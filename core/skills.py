@@ -1,0 +1,514 @@
+"""Progressive-disclosure local Skill registry (Anthropic / Antigravity layout, zero UI dependencies)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from core.i18n import t
+from core.workspace import get_workspace_dir
+from core.workspace import PROJECT_ROOT
+
+FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n(.*)$", re.DOTALL)
+
+# Active UIAdapter injected by core.engine.AgentEngine for interactive skill tools
+_ACTIVE_UI: Any = None
+
+
+def set_active_ui(ui: Any) -> None:
+    global _ACTIVE_UI
+    _ACTIVE_UI = ui
+
+
+def get_active_ui() -> Any:
+    return _ACTIVE_UI
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    m = FRONTMATTER_RE.match(text.lstrip("\ufeff"))
+    if not m:
+        return {}, text.strip()
+    meta_block, body = m.group(1), m.group(2).strip()
+    meta: dict[str, Any] = {}
+    for line in meta_block.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k = k.strip()
+        v = v.strip().strip("'\"")
+        low = v.lower()
+        if low == "true":
+            meta[k] = True
+        elif low == "false":
+            meta[k] = False
+        else:
+            meta[k] = v
+    return meta, body
+
+
+@dataclass
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    handler: Callable[..., Any]
+    skill_name: str
+    requires_confirm: bool = True
+    interactive: bool = False
+    label: str = ""
+    label_arg: str | tuple[str, ...] = ""
+
+    def display_name(self, arguments: dict[str, Any] | None = None) -> str:
+        """Return the skill-defined display label (with optional arg hint), falling back to raw name."""
+        base = self.label or self.name
+        if not arguments or not self.label_arg:
+            return base
+        keys = (self.label_arg,) if isinstance(self.label_arg, str) else self.label_arg
+        for k in keys:
+            val = str(arguments.get(k) or "").strip()
+            if val and val != ".":
+                if len(val) > 28:
+                    val = val[:27] + "…"
+                return f"{base} ({val})"
+        return base
+
+    def to_ollama_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+@dataclass
+class SkillCommandMeta:
+    name: str
+    description: str
+    skill_name: str
+    takes_arg: bool = False
+
+    @property
+    def completion_text(self) -> str:
+        return f"{self.name} " if self.takes_arg else self.name
+
+
+@dataclass
+class SkillMeta:
+    name: str
+    description: str
+    path: Path
+    skill_md_path: Path
+    title: str = ""
+    entry: str = ""
+    kind: str = "tool"
+    requires: list[str] = field(default_factory=list)
+    default_confirm: bool = True
+    command: SkillCommandMeta | None = None
+    activated: bool = False
+    instructions: str = ""
+    tools: list[ToolSpec] = field(default_factory=list)
+    command_handlers: dict[str, Callable[..., Any]] = field(default_factory=dict)
+
+    @property
+    def display_name(self) -> str:
+        """Return the skill author's friendly display title, falling back to machine name."""
+        return self.title or self.name
+
+
+class SkillRegistry:
+    """Progressive Skill registry: discovers metadata at startup and loads scripts lazily."""
+
+    def __init__(self, skills_dir: Path | None = None) -> None:
+        self._explicit_dir = skills_dir is not None
+        self.skills_dir = skills_dir if skills_dir is not None else (PROJECT_ROOT / "skills")
+        self.skills: list[SkillMeta] = []
+        self._skill_map: dict[str, SkillMeta] = {}
+        self._active_tools: dict[str, ToolSpec] = {}
+        self._module_cache: dict[str, Any] = {}
+        self._ui: Any = None
+        self.discover()
+
+    def _skill_search_dirs(self) -> list[Path]:
+        """Return directories to scan for skills (built-in `skills/` plus private `.lai/skills/`)."""
+        if self._explicit_dir:
+            return [self.skills_dir]
+        dirs = [self.skills_dir]
+        local_skills = get_workspace_dir() / "skills"
+        if local_skills.resolve() != self.skills_dir.resolve():
+            dirs.append(local_skills)
+        return dirs
+
+    def bind_ui(self, ui: Any) -> None:
+        self._ui = ui
+        set_active_ui(ui)
+
+    def discover(self) -> None:
+        self.skills.clear()
+        self._skill_map.clear()
+        self._active_tools.clear()
+        self._module_cache.clear()
+
+        for base_dir in self._skill_search_dirs():
+            if not base_dir.is_dir():
+                continue
+            for child in sorted(base_dir.iterdir()):
+                if not child.is_dir() or child.name.startswith(("_", ".")):
+                    continue
+                skill_md = child / "SKILL.md"
+                if not skill_md.is_file():
+                    continue
+
+                meta, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+                if meta.get("enabled") is False:
+                    continue
+
+                name = str(meta.get("name") or child.name)
+                title = str(meta.get("title") or meta.get("display_name") or "").strip()
+                desc = str(meta.get("description") or "")
+                entry = str(meta.get("entry") or "").strip()
+                raw_req = str(meta.get("requires") or "").strip()
+                requires = [r.strip() for r in re.split(r"[\s,，]+", raw_req) if r.strip()]
+                kind = str(meta.get("kind") or ("domain" if requires else "tool")).strip().lower()
+                default_confirm = bool(meta.get("confirm", True))
+                cmd_raw = str(meta.get("command") or "").strip()
+                cmd_meta: SkillCommandMeta | None = None
+                if cmd_raw.startswith("/"):
+                    cmd_meta = SkillCommandMeta(
+                        name=cmd_raw.lower(),
+                        description=str(meta.get("command_desc") or desc),
+                        skill_name=name,
+                        takes_arg=bool(meta.get("command_takes_arg", False)),
+                    )
+
+                item = SkillMeta(
+                    name=name,
+                    title=title,
+                    description=desc,
+                    path=child,
+                    skill_md_path=skill_md,
+                    entry=entry,
+                    kind=kind,
+                    requires=requires,
+                    default_confirm=default_confirm,
+                    command=cmd_meta,
+                )
+                if name in self._skill_map:
+                    self.skills = [s for s in self.skills if s.name != name]
+                self.skills.append(item)
+                self._skill_map[name] = item
+
+    def reset_active(self) -> None:
+        self._active_tools.clear()
+        for sk in self.skills:
+            sk.activated = False
+            sk.instructions = ""
+            sk.tools.clear()
+
+    def _resolve_entry_file(self, skill: SkillMeta) -> Path | None:
+        if skill.entry:
+            skill_root = skill.path.resolve()
+            candidate = (skill_root / skill.entry).resolve()
+            if not candidate.is_relative_to(skill_root):
+                raise ValueError(f"Skill `{skill.name}` entry path escapes skill directory: {skill.entry}")
+            return candidate if candidate.is_file() else None
+        return None
+
+    def _load_entry_module(self, script_path: Path, skill: SkillMeta) -> Any:
+        """Load and cache a skill's entry module so tools and slash commands share one instance."""
+        if skill.name in self._module_cache:
+            return self._module_cache[skill.name]
+        mod_name = f"lai_skill_{skill.name}_entry"
+        spec = importlib.util.spec_from_file_location(mod_name, script_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self._module_cache[skill.name] = module
+        return module
+
+    def _sync_command_handlers(self, module: Any, skill: SkillMeta) -> None:
+        raw_commands = getattr(module, "COMMANDS", {}) if module is not None else {}
+        if isinstance(raw_commands, dict):
+            skill.command_handlers = {
+                str(k).lower(): fn for k, fn in raw_commands.items() if callable(fn)
+            }
+
+    def _load_tools_module(self, script_path: Path, skill: SkillMeta) -> list[ToolSpec]:
+        module = self._load_entry_module(script_path, skill)
+        if module is None:
+            return []
+
+        self._sync_command_handlers(module, skill)
+
+        raw_tools = getattr(module, "TOOLS", [])
+        loaded: list[ToolSpec] = []
+        for item in raw_tools:
+            if not isinstance(item, dict):
+                continue
+            fn_name = str(item["name"])
+            raw_label_arg = item.get("label_arg", "")
+            if isinstance(raw_label_arg, (list, tuple)):
+                label_arg: str | tuple[str, ...] = tuple(str(x).strip() for x in raw_label_arg if str(x).strip())
+            else:
+                label_arg = str(raw_label_arg or "").strip()
+            loaded.append(
+                ToolSpec(
+                    name=fn_name,
+                    description=str(item.get("description", "")),
+                    parameters=item.get(
+                        "parameters", {"type": "object", "properties": {}}
+                    ),
+                    handler=item["handler"],
+                    skill_name=skill.name,
+                    requires_confirm=bool(
+                        item.get("requires_confirm", skill.default_confirm)
+                    ),
+                    interactive=bool(item.get("interactive", False)),
+                    label=str(item.get("label", "")).strip(),
+                    label_arg=label_arg,
+                )
+            )
+        return loaded
+
+    def skill_commands(self) -> list[SkillCommandMeta]:
+        """Return optional slash commands declared by discovered skills."""
+        return [sk.command for sk in self.skills if sk.command is not None]
+
+    def dispatch_skill_command(
+        self,
+        cmd_name: str,
+        session: Any,
+        ui: Any,
+        arg: str,
+    ) -> tuple[bool, str | None]:
+        """Lazily load and execute a skill-contributed slash command if registered."""
+        key = cmd_name.lower()
+        for sk in self.skills:
+            if sk.command is None or sk.command.name != key:
+                continue
+            if key not in sk.command_handlers:
+                entry_file = self._resolve_entry_file(sk)
+                if entry_file is not None:
+                    module = self._load_entry_module(entry_file, sk)
+                    self._sync_command_handlers(module, sk)
+            handler = sk.command_handlers.get(key)
+            if handler is None:
+                return False, None
+            return True, handler(session, ui, arg)
+        return False, None
+
+    def _activate_single(self, skill: SkillMeta) -> None:
+        if skill.activated:
+            return
+        _, body = _parse_frontmatter(skill.skill_md_path.read_text(encoding="utf-8"))
+        skill.instructions = body
+        entry_file = self._resolve_entry_file(skill)
+        if entry_file is not None:
+            skill.tools = self._load_tools_module(entry_file, skill)
+            for tool in skill.tools:
+                self._active_tools[tool.name] = tool
+        skill.activated = True
+
+    def activate(self, skill_name: str, _visited: set[str] | None = None) -> dict[str, Any]:
+        skill = self._skill_map.get(skill_name)
+        if skill is None:
+            available = [s.name for s in self.skills]
+            return {"error": f"未找到名为 `{skill_name}` 的 Skill。可用列表: {available}"}
+
+        is_root_call = _visited is None
+        visited = _visited if _visited is not None else set()
+        if skill_name in visited:
+            return {"skill": skill_name, "status": "already_visited"}
+        visited.add(skill_name)
+
+        # Avoid re-injecting thousands of instruction chars when the model reloads an already-active skill
+        if is_root_call and skill.activated:
+            dep_tools: list[str] = [tool.name for tool in skill.tools]
+            for dep_name in skill.requires:
+                dep_skill = self._skill_map.get(dep_name)
+                if dep_skill is not None:
+                    for tool in dep_skill.tools:
+                        if tool.name not in dep_tools:
+                            dep_tools.append(tool.name)
+            return {
+                "skill": skill.name,
+                "status": "already_active",
+                "unlocked_tools": dep_tools,
+                "note": "该 Skill 及其依赖已在当前会话激活，请直接调用已解锁工具，无需重复加载。",
+            }
+
+        self._activate_single(skill)
+
+        activated_deps: list[str] = []
+        dep_instructions: list[str] = []
+        unlocked: list[str] = [tool.name for tool in skill.tools]
+
+        for dep_name in skill.requires:
+            dep_skill = self._skill_map.get(dep_name)
+            if dep_skill is None or dep_name in visited:
+                continue
+            was_active = dep_skill.activated
+            self.activate(dep_name, _visited=visited)
+            activated_deps.append(dep_name)
+            for tool in dep_skill.tools:
+                if tool.name not in unlocked:
+                    unlocked.append(tool.name)
+            if not was_active and dep_skill.instructions:
+                dep_instructions.append(f"## 依赖技能说明：{dep_name}\n{dep_skill.instructions}")
+
+        refs_dir = skill.path / "references"
+        ref_files = (
+            sorted(
+                p.name
+                for p in refs_dir.iterdir()
+                if p.is_file() and not p.name.startswith(".")
+            )
+            if refs_dir.is_dir()
+            else []
+        )
+
+        combined_instructions = skill.instructions
+        if dep_instructions:
+            combined_instructions += "\n\n---\n" + "\n\n---\n".join(dep_instructions)
+
+        return {
+            "skill": skill.name,
+            "status": "activated",
+            "activated_dependencies": activated_deps,
+            "unlocked_tools": unlocked,
+            "references": ref_files,
+            "instructions": combined_instructions,
+        }
+
+    def _ask_user_handler(
+        self,
+        question: str,
+        options: list[str] | None = None,
+        allow_custom: bool = True,
+    ) -> dict[str, Any]:
+        ui = self._ui or get_active_ui()
+        if ui is None:
+            return {"cancelled": True, "reason": "当前运行模式未绑定交互界面"}
+        return ui.ask_user(question=question, options=options, allow_custom=allow_custom)
+
+    def _meta_ask_user_tool(self) -> ToolSpec:
+        return ToolSpec(
+            name="ask_user",
+            description=(
+                "当需要用户做选择或补充自由文本信息时调用，通过当前前端（终端/TUI/WebUI）弹出选择框或输入框。"
+                "若只需用户自由输入（如名称、关键词、路径），请省略 options 或传空数组 []，前端会自动弹出纯输入框，严禁编造“输入xxx”之类的假选项。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "简洁明确的问题（如：请选择数据来源 / 请输入新的助手名称）",
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：2~5 个简短清晰的预设选项（不要加序号，也不要加“其他”或“输入xxx”等假选项；若需用户自由输入请省略或传 []）",
+                    },
+                },
+                "required": ["question"],
+            },
+            handler=self._ask_user_handler,
+            skill_name="_core",
+            requires_confirm=False,
+            interactive=True,
+            label=t("tool.meta.ask_user"),
+        )
+
+    def _meta_load_skill_tool(self) -> ToolSpec:
+        names = [s.name for s in self.skills]
+        return ToolSpec(
+            name="load_skill",
+            description="按需动态加载指定 Skill 的完整操作说明与本地工具。调用后该 Skill 及其依赖的工具会在下一步立即可用。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "skill_name": {
+                        "type": "string",
+                        "description": f"要加载的 Skill 名称，可选值: {', '.join(names)}",
+                        "enum": names,
+                    }
+                },
+                "required": ["skill_name"],
+            },
+            handler=self.activate,
+            skill_name="_core",
+            requires_confirm=False,
+            label=t("tool.meta.load_skill"),
+            label_arg="skill_name",
+        )
+
+    def ollama_tools(self) -> list[dict[str, Any]]:
+        schemas = [self._meta_ask_user_tool().to_ollama_schema()]
+        if self.skills:
+            schemas.append(self._meta_load_skill_tool().to_ollama_schema())
+        schemas.extend(tool.to_ollama_schema() for tool in self._active_tools.values())
+        return schemas
+
+    def get_tool(self, name: str) -> ToolSpec | None:
+        if name == "ask_user":
+            return self._meta_ask_user_tool()
+        if name == "load_skill" and self.skills:
+            return self._meta_load_skill_tool()
+        return self._active_tools.get(name)
+
+    def skill_display_name(self, skill_name: str) -> str:
+        """Resolve a skill's friendly display title, falling back to its machine name."""
+        sk = self._skill_map.get(skill_name)
+        return sk.display_name if sk is not None else skill_name
+
+    def tool_display_name(self, name: str, arguments: dict[str, Any] | None = None) -> str:
+        """Resolve a tool's skill-defined display label, falling back to its raw name."""
+        tool = self.get_tool(name)
+        if tool is None:
+            return name
+        if name == "load_skill" and arguments and arguments.get("skill_name"):
+            resolved_args = dict(arguments)
+            resolved_args["skill_name"] = self.skill_display_name(str(arguments["skill_name"]))
+            return tool.display_name(resolved_args)
+        return tool.display_name(arguments)
+
+    def execute(self, name: str, arguments: dict[str, Any]) -> str:
+        tool = self.get_tool(name)
+        if tool is None:
+            return json.dumps({"error": f"未知或尚未激活的工具: {name}"}, ensure_ascii=False)
+        try:
+            result = tool.handler(**(arguments or {}))
+            if isinstance(result, str):
+                return result
+            return json.dumps(result, ensure_ascii=False, default=str)
+        except Exception as exc:
+            return json.dumps({"error": f"工具执行失败: {exc}"}, ensure_ascii=False)
+
+    def system_prompt_appendix(self) -> str:
+        """Inject generic routing guidelines and auto-grouped Skill metadata (zero domain hardcoding)."""
+        domain_skills = [s for s in self.skills if s.kind == "domain"]
+        base_skills = [s for s in self.skills if s.kind != "domain"]
+
+        lines = [
+            "\n\n---\n## 交互与本地技能调度原则",
+            "1. **优先匹配领域业务技能（区分附件与查库）**：若用户本轮已附加本地文档/图片，优先直接基于附件内容回答，不要误加载无关的外部技能；若用户意图明确匹配下方「领域业务技能」，第一步直接调用 `load_skill` 加载并严格按其内部约定执行。",
+            "2. **按需加载与克制提问**：能通过技能或工具自行查明的信息不要反问用户；仅在确实缺少必要上下文或存在歧义决策时，调用 `ask_user` 提供选项。若工具因环境错误失败或用户拒绝/取消，立即停止重试并结束本轮。当 `ask_user` 返回 `mode: 'free_text_instruction'` 时，按用户的自由输入灵活继续推进。",
+        ]
+        if domain_skills:
+            lines.append("\n### 领域业务技能（命中对应场景时优先第一步加载）")
+            for sk in domain_skills:
+                lines.append(f"- `{sk.name}`: {sk.description}")
+        if base_skills:
+            lines.append("\n### 基础能力技能（无匹配领域技能时按需加载）")
+            for sk in base_skills:
+                lines.append(f"- `{sk.name}`: {sk.description}")
+        return "\n".join(lines)

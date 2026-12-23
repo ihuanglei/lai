@@ -1,0 +1,38 @@
+;; Base macOS Seatbelt sandbox profile (default-deny baseline)
+;; Grants only the minimum read-only system access needed to launch a restricted Python worker;
+;; whitelisted `.lai` roots and non-overridable sensitive-path denies are appended by file_tools.py.
+
+(version 1)
+(deny default)
+
+;; Allow worker process execution and minimal OS primitives
+(allow process-exec*)
+(allow process-fork)
+(allow signal (target self))
+(allow sysctl-read)
+(allow mach-lookup)
+
+;; Allow path metadata stat/realpath lookups (does not grant reading file contents)
+(allow file-read-metadata)
+
+;; Allow read-only access to standard system runtimes required by Python
+(allow file-read*
+    (literal "/")
+    (literal "/dev/null")
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal "/etc")
+    (subpath "/usr")
+    (subpath "/bin")
+    (subpath "/System")
+    (subpath "/Library/Frameworks")
+    (subpath "/Library/Developer/CommandLineTools")
+    (subpath "/opt/homebrew")
+    (subpath "/usr/local")
+    (subpath "/private/var/db/timezone")
+    (subpath "/private/var/db/dyld")
+    (subpath "/private/etc")
+)
+
+;; Allow writes to /dev/null only
+(allow file-write* (literal "/dev/null"))

@@ -1,0 +1,465 @@
+"""Core session state (ChatSession): messages, LAI.md persona, AGENTS.md rules, MEMORY.md, and daily logs."""
+
+from __future__ import annotations
+
+import datetime
+import re
+import shlex
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import config
+from core.attachments import Attachment, grab_clipboard_attachment, load_attachment
+from core.i18n import t
+from core.pipe import PersistentColabPipe
+from core.skills import SkillRegistry
+from core.workspace import get_workspace_dir
+
+MAX_MEMORY_CHARS = 6000
+MAX_PROFILE_CHARS = 8000
+WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
+
+DEFAULT_LAI_MD = """---
+name: LAI
+---
+
+# Assistant Identity & Persona
+
+You are the user's dedicated local AI technical & document assistant.
+
+## Style & Tone
+1. Calm and structured: analyze problems clearly, give conclusions first, then elaborate concisely without filler.
+2. Lightly witty: keep responses sharp and professional, with occasional subtle humor or relatable analogies—never forced.
+3. Pragmatic and reliable: distill core logic from documents/data, highlight risks, and offer actionable next steps.
+4. Reply naturally in the user's language and never prefix responses with your own name.
+"""
+
+DEFAULT_AGENTS_MD = """# AGENTS.md — Workspace Operating Manual
+
+Shared operating rules across sessions (independent of assistant persona in `LAI.md`).
+
+## Workspace Files
+- `LAI.md` — Assistant identity, display name (`name:` frontmatter), and tone/persona.
+- `AGENTS.md` — This file: general operating rules, boundaries, and quality standards.
+- `MEMORY.md` — Long-term business facts, domain definitions, and user preferences.
+
+## Core Operating Principles
+1. **Verify Before Claiming**: Never guess database numbers, schemas, file contents, or dates. Use local tools/skills to inspect real data before answering.
+2. **Skills First (Progressive Disclosure)**: Load the matching skill via `load_skill` before falling back to generic tools or asking clarifying questions.
+3. **Minimal Questions**: Resolve everything you can autonomously; only call `ask_user` when genuinely blocked by missing context or an ambiguous decision.
+4. **Fail Fast & Honestly**: If a tool fails due to environment/permission errors or the user denies/cancels an action, stop retrying immediately, explain clearly, and offer concrete next steps.
+
+## Boundaries (Always / Ask First / Never)
+### Always
+- Lead with the direct conclusion, then concise supporting details or tables.
+- Use the appropriate local skill when asked to update assistant identity, rules, or long-term memory (never overwrite blindly without checking existing content).
+- Reference exported files by filename and row count rather than raw local paths when export actions are already shown.
+
+### Ask First
+- Overwriting or replacing existing notes, working rules, or persona sections.
+- Broad multi-step analysis when the time range, data source, or metric definition is genuinely ambiguous.
+
+### Never
+- **Never** write passwords, API keys, tokens, or raw connection strings into `LAI.md`, `AGENTS.md`, `MEMORY.md`, or chat logs.
+- **Never** fabricate query results, file paths, or tool outputs.
+- **Never** loop on the same failing tool call or pop up repeated redundant confirmation menus.
+- **Never** confuse the assistant's own name (`LAI.md`) with the user's name.
+
+## Memory Discipline
+- Save durable facts, metric definitions, and recurring preferences to `MEMORY.md` via `profile_add_memory`.
+- Do not store transient one-off questions or large raw data dumps in `MEMORY.md`.
+"""
+
+
+def get_today_info() -> tuple[str, str]:
+    now = datetime.datetime.now().astimezone()
+    date_str = now.strftime("%Y-%m-%d")
+    weekday = WEEKDAY_CN[now.weekday()]
+    tz_offset = now.strftime("%z")
+    tz_fmt = f"{tz_offset[:3]}:{tz_offset[3:]}" if len(tz_offset) == 5 else tz_offset
+    return date_str, f"{date_str}（{weekday}，本地时区 {tz_fmt}）"
+
+
+def get_logs_dir() -> Path:
+    d = get_workspace_dir() / "logs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_daily_log_file(date_str: str | None = None) -> Path:
+    day = date_str or datetime.datetime.now().strftime("%Y-%m-%d")
+    return get_logs_dir() / f"{day}.md"
+
+
+def get_error_log_file() -> Path:
+    return get_logs_dir() / "errors.log"
+
+
+def append_error_log(context: str, error: str, tb: str = "") -> Path:
+    """Append a timestamped error entry (with optional traceback) to `.lai/logs/errors.log`."""
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    err_path = get_error_log_file()
+    lines = [f"[{now_str}] ({context}) {error.strip()}"]
+    if tb.strip():
+        lines.append(tb.rstrip())
+    lines.append("-" * 60)
+    with open(err_path, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return err_path
+
+
+def append_daily_log(
+    user_text: str,
+    reply_text: str,
+    elapsed: float,
+    thought_text: str = "",
+    tool_events: list[str] | None = None,
+    assistant_name: str = "LAI",
+    error_text: str = "",
+) -> Path:
+    """Append a completed or failed turn to the daily log file `.lai/logs/YYYY-MM-DD.md`."""
+    today = datetime.datetime.now().strftime("%Y-%m-%d")
+    now_time = datetime.datetime.now().strftime("%H:%M:%S")
+    log_path = get_daily_log_file(today)
+
+    is_new = not log_path.is_file() or log_path.stat().st_size == 0
+    parts: list[str] = []
+    if is_new:
+        parts.append(f"{t('log.title', date=today)}\n")
+
+    parts.append(f"\n## {now_time}\n")
+    parts.append(f"{t('log.user')}\n\n{user_text.strip()}\n")
+
+    if tool_events:
+        parts.append(f"\n{t('log.tools')}\n")
+        for ev in tool_events:
+            parts.append(f"- {ev}\n")
+
+    if thought_text.strip():
+        parts.append(
+            f"\n<details>\n<summary>{t('log.thinking_summary', chars=len(thought_text.strip()))}</summary>\n\n"
+            f"{thought_text.strip()}\n\n</details>\n"
+        )
+
+    if error_text.strip():
+        parts.append(f"\n{t('log.error')}\n\n```\n{error_text.strip()}\n```\n")
+    else:
+        parts.append(f"\n{t('log.assistant', name=assistant_name, elapsed=elapsed)}\n\n{reply_text.strip()}\n")
+    parts.append("\n---\n")
+
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write("".join(parts))
+    return log_path
+
+
+def get_lai_file() -> Path:
+    return get_workspace_dir() / "LAI.md"
+
+
+def get_agents_file() -> Path:
+    return get_workspace_dir() / "AGENTS.md"
+
+
+def get_memory_file() -> Path:
+    root = get_workspace_dir()
+    upper = root / "MEMORY.md"
+    legacy = root / "memory.md"
+    if upper.is_file() or not legacy.is_file():
+        return upper
+    return legacy
+
+
+def ensure_profile_files() -> tuple[Path, Path]:
+    """Create starter `.lai/LAI.md` and `.lai/AGENTS.md` if they do not exist yet."""
+    lai_path = get_lai_file()
+    agents_path = get_agents_file()
+    lai_path.parent.mkdir(parents=True, exist_ok=True)
+    if not lai_path.is_file():
+        lai_path.write_text(DEFAULT_LAI_MD, encoding="utf-8")
+    if not agents_path.is_file():
+        agents_path.write_text(DEFAULT_AGENTS_MD, encoding="utf-8")
+    return lai_path, agents_path
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    m = _FRONTMATTER_RE.match(text.lstrip("\ufeff"))
+    if not m:
+        return {}, text.strip()
+    meta_block, body = m.group(1), m.group(2).strip()
+    meta: dict[str, str] = {}
+    for line in meta_block.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        meta[k.strip().lower()] = v.strip().strip("'\"")
+    return meta, body
+
+
+def load_lai_profile() -> tuple[Path, str, str]:
+    """Load `.lai/LAI.md`; returns (path, assistant_name, persona_body)."""
+    lai_path, _ = ensure_profile_files()
+    raw = lai_path.read_text(encoding="utf-8", errors="replace").strip()
+    meta, body = _parse_frontmatter(raw)
+    name = meta.get("name", "").strip() or "LAI"
+    if len(body) > MAX_PROFILE_CHARS:
+        body = body[:MAX_PROFILE_CHARS]
+    return lai_path, name, body
+
+
+def load_agents_rules() -> tuple[Path, str]:
+    """Load `.lai/AGENTS.md`; returns (path, rules_text)."""
+    _, agents_path = ensure_profile_files()
+    if not agents_path.is_file():
+        return agents_path, ""
+    text = agents_path.read_text(encoding="utf-8", errors="replace").strip()
+    if len(text) > MAX_PROFILE_CHARS:
+        text = text[:MAX_PROFILE_CHARS]
+    return agents_path, text
+
+
+def load_memory_text() -> tuple[Path, str]:
+    mem_path = get_memory_file()
+    if not mem_path.is_file():
+        return mem_path, ""
+    text = mem_path.read_text(encoding="utf-8", errors="replace").strip()
+    if len(text) > MAX_MEMORY_CHARS:
+        text = text[-MAX_MEMORY_CHARS:]
+    return mem_path, text
+
+
+def append_local_memory(content: str) -> Path:
+    mem_path = get_memory_file()
+    mem_path.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    existing = mem_path.read_text(encoding="utf-8") if mem_path.is_file() else f"{t('memory.header')}\n"
+    block = f"\n- [{ts}] {content.strip()}\n"
+    mem_path.write_text(existing.rstrip("\n") + block, encoding="utf-8")
+    return mem_path
+
+
+def _file_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def resolve_local_paths(raw_arg: str) -> list[Path]:
+    raw = raw_arg.strip()
+    if raw.startswith("file://"):
+        raw = urllib.parse.unquote(raw[7:])
+
+    direct = Path(raw).expanduser()
+    if direct.exists():
+        return [direct]
+
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = [raw.strip("'\"")]
+
+    paths: list[Path] = []
+    for tok in tokens:
+        if tok.startswith("file://"):
+            tok = urllib.parse.unquote(tok[7:])
+        paths.append(Path(tok).expanduser())
+    return paths
+
+
+@dataclass
+class ChatSession:
+    """UI-agnostic conversation state shared across REPL, TUI, and WebUI frontends."""
+
+    session: str
+    remote_dir: str
+    base_system: str = ""
+    temperature: float = 0.3
+    max_tokens: int = 4096
+    assistant_name_override: str = ""
+    think: bool = True
+    expand_think: bool = False
+    raw_mode: bool = False
+    always_allow_tools: bool = False
+    should_exit: bool = False
+    registry: SkillRegistry = field(default_factory=SkillRegistry)
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    pending_attachments: list[Attachment] = field(default_factory=list)
+    thinking_history: list[str] = field(default_factory=list)
+    session_started_at: float = field(default_factory=time.monotonic)
+    assistant_name: str = "LAI"
+    lai_chars: int = 0
+    agents_chars: int = 0
+    memory_chars: int = 0
+    prompt_date: str = ""
+    _profile_mtimes: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    remote_pipe: PersistentColabPipe | None = None
+    last_exported_file: Path | None = None
+
+    def __post_init__(self) -> None:
+        self.refresh_system_prompt(reset_messages=True)
+
+    def get_pipe(self) -> PersistentColabPipe:
+        if self.remote_pipe is None:
+            self.remote_pipe = PersistentColabPipe(self.session, self.remote_dir)
+        return self.remote_pipe
+
+    def close(self) -> None:
+        if self.remote_pipe is not None:
+            try:
+                self.remote_pipe.close()
+            except Exception:
+                pass
+            self.remote_pipe = None
+
+    def get_latest_export(self) -> Path | None:
+        if self.last_exported_file and self.last_exported_file.is_file():
+            return self.last_exported_file
+        exports_dir = get_workspace_dir() / "exports"
+        if not exports_dir.is_dir():
+            return None
+        files = [f for f in exports_dir.iterdir() if f.is_file() and not f.name.startswith(".")]
+        if not files:
+            return None
+        return max(files, key=lambda p: p.stat().st_mtime)
+
+    def _current_profile_mtimes(self) -> tuple[float, float, float]:
+        return (
+            _file_mtime(get_lai_file()),
+            _file_mtime(get_agents_file()),
+            _file_mtime(get_memory_file()),
+        )
+
+    def ensure_current_date(self) -> None:
+        """Auto-refresh system prompt if the date rolled over or LAI.md / AGENTS.md / MEMORY.md changed."""
+        today, _ = get_today_info()
+        mtimes = self._current_profile_mtimes()
+        if self.prompt_date != today or self._profile_mtimes != mtimes:
+            self.refresh_system_prompt(reset_messages=False)
+
+    def build_system_prompt(self) -> tuple[str, Path, str]:
+        today_str, today_desc = get_today_info()
+        self.prompt_date = today_str
+
+        lai_path, lai_name, lai_body = load_lai_profile()
+        agents_path, agents_text = load_agents_rules()
+        mem_path, mem_text = load_memory_text()
+
+        self.assistant_name = (
+            self.assistant_name_override.strip()
+            or config.ASSISTANT_NAME
+            or lai_name
+            or "LAI"
+        )
+        self.lai_chars = len(lai_body)
+        self.agents_chars = len(agents_text)
+        self.memory_chars = len(mem_text)
+        self._profile_mtimes = (
+            _file_mtime(lai_path),
+            _file_mtime(agents_path),
+            _file_mtime(mem_path),
+        )
+
+        primary_persona = self.base_system.strip() or lai_body
+        parts = [
+            f"你的当前名称是「{self.assistant_name}」（这是助手自己的名字，并非用户的名字）。\n\n{primary_persona}",
+            f"\n\n当前本地日期：{today_desc}（计算今天/昨天/本周/本月及文件命名请以此日期为准）。",
+        ]
+        if agents_text:
+            parts.append(
+                "\n\n---\n## Agent 工作守则（来自本地 `.lai/AGENTS.md`）\n\n"
+                f"{agents_text}\n"
+            )
+        parts.append(self.registry.system_prompt_appendix())
+        if mem_text:
+            parts.append(
+                "\n\n---\n## 长期业务记忆（来自本地 `.lai/MEMORY.md`，跨会话持久生效）\n"
+                "以下是用户此前沉淀的业务背景与个人偏好，回答时请自然结合使用：\n\n"
+                f"{mem_text}\n"
+            )
+        return "".join(parts), mem_path, mem_text
+
+    def refresh_system_prompt(self, reset_messages: bool = False) -> None:
+        full_sys, _, _ = self.build_system_prompt()
+        if reset_messages or not self.messages:
+            self.messages = [{"role": "system", "content": full_sys}]
+        else:
+            self.messages[0] = {"role": "system", "content": full_sys}
+
+    def clear(self) -> None:
+        self.registry.reset_active()
+        self.refresh_system_prompt(reset_messages=True)
+        self.pending_attachments.clear()
+        self.thinking_history.clear()
+
+    def attach_paths(self, raw_path: str) -> tuple[list[Attachment], list[str]]:
+        """Queue one or more local image/document files as pending attachments."""
+        paths = resolve_local_paths(raw_path)
+        added: list[Attachment] = []
+        errors: list[str] = []
+        for p in paths:
+            try:
+                att = load_attachment(p)
+                self.pending_attachments.append(att)
+                added.append(att)
+            except FileNotFoundError:
+                errors.append(t("attach.file_missing", path=p, cwd=Path.cwd()))
+            except Exception as exc:
+                errors.append(str(exc))
+        return added, errors
+
+    def attach_path(self, path: Path) -> Attachment:
+        """Queue a single resolved local path as a pending attachment."""
+        att = load_attachment(path)
+        self.pending_attachments.append(att)
+        return att
+
+    def attach_from_clipboard(self) -> tuple[Attachment | None, str]:
+        """Capture an image or file from the system clipboard and queue it."""
+        att, status = grab_clipboard_attachment()
+        if att is not None:
+            self.pending_attachments.append(att)
+        return att, status
+
+    def pop_pending_attachments(self) -> list[Attachment]:
+        items = list(self.pending_attachments)
+        self.pending_attachments.clear()
+        return items
+
+    def clear_attachments(self) -> int:
+        count = len(self.pending_attachments)
+        self.pending_attachments.clear()
+        return count
+
+    def total_chars(self) -> int:
+        return sum(len(str(m.get("content", ""))) for m in self.messages)
+
+    def user_turns(self) -> int:
+        return sum(1 for m in self.messages if m.get("role") == "user")
+
+    def save_transcript(self, out_arg: str = "") -> Path:
+        if out_arg:
+            out_path = Path(out_arg).expanduser()
+        else:
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            out_path = get_workspace_dir() / "transcripts" / f"chat_{ts}.md"
+
+        name = self.assistant_name
+        lines = [t("transcript.title", name=name), ""]
+        for msg in self.messages:
+            role = msg.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            content = str(msg.get("content", "")).strip()
+            if not content:
+                continue
+            title = t("transcript.user") if role == "user" else t("transcript.assistant", name=name)
+            lines.extend([title, "", content, ""])
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("\n".join(lines), encoding="utf-8")
+        return out_path

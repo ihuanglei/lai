@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.env
+.secrets.json
+.venv/
+venv/
+models/
+llama_bin/
+outputs/
+.lai/
+notes/.backups/
+.ipynb_checkpoints/
+.DS_Store
+skills/hiskq/
+skills/*.local/

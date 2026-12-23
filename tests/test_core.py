@@ -1,0 +1,321 @@
+"""Unit tests for core modules: pipe, engine, skills registry, workspace, and attachments."""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zlib
+from pathlib import Path
+
+from core.attachments import extract_local_paths_from_paste, load_attachment, prune_old_uploads
+from core.commands import commands
+from core.engine import AgentEngine
+from core.events import AttachmentsChangedEvent, ExportReadyEvent
+from core.pipe import PersistentColabPipe
+from core.protocols import HeadlessUIAdapter
+from core.session import ChatSession
+from core.skills import SkillRegistry
+from core.workspace import copy_to_downloads
+
+
+def _make_png() -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack("!IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+    raw = b"\x00\xff\x00\x00\x00\xff\x00\x00\x00\x00\xff\x00\x00\xff\x00\x00"
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+class CoreTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_root = os.environ.get("LAI_FILES_ROOT")
+        os.environ["LAI_FILES_ROOT"] = self._tmp.name
+        self.tmp_path = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        if self._old_root is None:
+            os.environ.pop("LAI_FILES_ROOT", None)
+        else:
+            os.environ["LAI_FILES_ROOT"] = self._old_root
+        self._tmp.cleanup()
+
+    def test_zero_skill_isolation(self) -> None:
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        reg = SkillRegistry(skills_dir=empty)
+        self.assertEqual(reg.skills, [])
+        session = ChatSession(session="zero", remote_dir="/tmp", registry=reg)
+        ui = HeadlessUIAdapter()
+        self.assertNotIn("/cred", [c.strip() for c, _ in commands.completion_items(reg)])
+        self.assertTrue(commands.dispatch(session, ui, "/skills")[0])
+        self.assertTrue(commands.dispatch(session, ui, "/help")[0])
+
+    def test_skill_registry_dedup_cache_and_path_escape(self) -> None:
+        skills_dir = self.tmp_path / "custom_skills"
+        sk_dir = skills_dir / "demo"
+        (sk_dir / "scripts").mkdir(parents=True)
+        (sk_dir / "SKILL.md").write_text(
+            "---\nname: demo\ndescription: Demo skill\nentry: scripts/mod.py\ncommand: /demo\n---\n\nLong instructions body.",
+            encoding="utf-8",
+        )
+        (sk_dir / "scripts/mod.py").write_text(
+            "LOAD_COUNT = 1\n"
+            "def _cmd(session, ui, arg): return 'ok'\n"
+            "COMMANDS = {'/demo': _cmd}\n"
+            "TOOLS = [{'name': 'demo_echo', 'description': 'echo', 'handler': lambda: {'ok': True}}]\n",
+            encoding="utf-8",
+        )
+        # Sibling directory with matching prefix to verify is_relative_to blocks escape
+        evil_dir = skills_dir / "demo_evil"
+        evil_dir.mkdir(parents=True)
+        (evil_dir / "pwn.py").write_text("TOOLS = []\n", encoding="utf-8")
+        esc_dir = skills_dir / "escape"
+        esc_dir.mkdir(parents=True)
+        (esc_dir / "SKILL.md").write_text(
+            "---\nname: escape\ndescription: bad\nentry: ../demo_evil/pwn.py\n---\nbody",
+            encoding="utf-8",
+        )
+
+        reg = SkillRegistry(skills_dir=skills_dir)
+
+        # Dispatching command before activation caches module; activate reuses same module instance
+        handled, res = reg.dispatch_skill_command("/demo", None, None, "")
+        self.assertTrue(handled)
+        self.assertEqual(res, "ok")
+        mod_before = reg._module_cache["demo"]
+
+        first = reg.activate("demo")
+        self.assertEqual(first["status"], "activated")
+        self.assertIn("Long instructions body.", first["instructions"])
+        self.assertIs(reg._module_cache["demo"], mod_before)
+
+        # Second activate returns compact already_active without re-injecting instructions
+        second = reg.activate("demo")
+        self.assertEqual(second["status"], "already_active")
+        self.assertNotIn("instructions", second)
+
+        # Prefix-collision path escape must raise ValueError
+        with self.assertRaises(ValueError):
+            reg.activate("escape")
+
+    def test_engine_restores_attachments_on_first_turn_failure(self) -> None:
+        img = self.tmp_path / "shot.png"
+        img.write_bytes(_make_png())
+
+        class FailingPipe:
+            def connect(self, progress_runner=None) -> None:
+                raise RuntimeError("remote down")
+
+            def close(self) -> None:
+                pass
+
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        session = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
+        session.remote_pipe = FailingPipe()  # type: ignore[assignment]
+        session.attach_path(img)
+
+        ui = HeadlessUIAdapter()
+        engine = AgentEngine(session=session, ui=ui)
+        reply = engine.run_turn("analyze this")
+        self.assertEqual(reply, "")
+        self.assertEqual(len(session.pending_attachments), 1)
+        self.assertEqual(session.pending_attachments[0].name, "shot.png")
+        self.assertTrue(any(isinstance(e, AttachmentsChangedEvent) and e.count == 1 for e in ui.events))
+
+        from core.session import get_daily_log_file, get_error_log_file
+
+        self.assertIn("remote down", get_daily_log_file().read_text(encoding="utf-8"))
+        self.assertIn("remote down", get_error_log_file().read_text(encoding="utf-8"))
+
+    def test_engine_finalizes_when_thinking_omits_closing_tag(self) -> None:
+        calls_seen: list[dict] = []
+
+        class ThinkingOnlyThenFinalPipe:
+            def connect(self, progress_runner=None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def stream_chat(self, payload, progress_runner=None):
+                calls_seen.append(dict(payload))
+                if len(calls_seen) == 1:
+                    yield {"type": "thinking", "text": "Forgot to close think tag and wrote answer here"}
+                    yield {"type": "done"}
+                else:
+                    yield {"type": "content", "text": "Clean final answer."}
+                    yield {"type": "done"}
+
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        session = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
+        session.remote_pipe = ThinkingOnlyThenFinalPipe()  # type: ignore[assignment]
+        engine = AgentEngine(session=session, ui=HeadlessUIAdapter())
+        reply = engine.run_turn("check schedule")
+        self.assertEqual(reply, "Clean final answer.")
+        self.assertEqual(len(calls_seen), 2)
+        self.assertTrue(calls_seen[0]["think"])
+        self.assertFalse(calls_seen[1]["think"])
+        self.assertEqual(session.messages[-1], {"role": "assistant", "content": "Clean final answer."})
+
+    def test_generic_export_event_without_hardcoded_tool_name(self) -> None:
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        session = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
+        ui = HeadlessUIAdapter(auto_approve=True)
+        engine = AgentEngine(session=session, ui=ui)
+
+        out_file = self.tmp_path / "summary.csv"
+        out_file.write_text("k,v\na,1\n", encoding="utf-8")
+        redacted = engine._handle_export_if_needed(
+            "custom_any_exporter",
+            json.dumps({"status": "exported", "file": str(out_file), "filename": "summary.csv", "row_count": 1}),
+        )
+        self.assertTrue(any(isinstance(e, ExportReadyEvent) and e.filename == "summary.csv" for e in ui.events))
+        self.assertNotIn(str(out_file), redacted)
+
+    def test_pipe_stderr_drain_and_clean_close_race(self) -> None:
+        pipe = PersistentColabPipe("test")
+        # Spawn a tiny local python child that prints >100KB to stderr without blocking, then exits when closed
+        code = (
+            "import sys, time\n"
+            "for i in range(2500):\n"
+            "    sys.stderr.write('warn line ' + ('x' * 50) + '\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.write('{\"type\":\"done\"}\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(5)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", code],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        pipe._proc = proc
+        pipe._closed_intentionally = False
+        pipe._start_stderr_drain(proc)
+        # Child must reach stdout output without deadlocking on >128KB stderr
+        line = proc.stdout.readline()  # type: ignore[union-attr]
+        self.assertIn("done", line)
+        pipe.close()
+        self.assertTrue(pipe._closed_intentionally)
+        self.assertIsNone(pipe._proc)
+
+    def test_copy_to_downloads_avoids_overwrite_and_save_under_workspace(self) -> None:
+        dl_dir = self.tmp_path / "Downloads"
+        src = self.tmp_path / "report.xlsx"
+        src.write_text("v1", encoding="utf-8")
+
+        d1 = copy_to_downloads(src, downloads_dir=dl_dir)
+        self.assertEqual(d1.name, "report.xlsx")
+        src.write_text("v2", encoding="utf-8")
+        d2 = copy_to_downloads(src, downloads_dir=dl_dir)
+        self.assertEqual(d2.name, "report (1).xlsx")
+        self.assertEqual(d1.read_text(encoding="utf-8"), "v1")
+        self.assertEqual(d2.read_text(encoding="utf-8"), "v2")
+
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        session = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
+        saved = session.save_transcript()
+        self.assertEqual(saved.parent.name, "transcripts")
+        self.assertTrue(saved.is_file())
+
+    def test_attachments_and_upload_pruning(self) -> None:
+        img = self.tmp_path / "a b.png"
+        img.write_bytes(_make_png())
+        self.assertEqual(load_attachment(img).kind, "image")
+        self.assertEqual(extract_local_paths_from_paste(str(img).replace(" ", "\\ ")), [img.resolve()])
+        self.assertEqual(extract_local_paths_from_paste("regular prose text"), [])
+
+        bad = self.tmp_path / "doc.pdf"
+        bad.write_bytes(b"%PDF-1.4\x00binary")
+        with self.assertRaises(ValueError):
+            load_attachment(bad)
+
+        uploads = Path(self._tmp.name) / ".lai" / "uploads"
+        uploads.mkdir(parents=True, exist_ok=True)
+        old_clip = uploads / "clipboard_20200101_000000.png"
+        old_clip.write_bytes(b"old")
+        old_ts = time.time() - 10 * 86400
+        os.utime(old_clip, (old_ts, old_ts))
+        fresh_clip = uploads / "clipboard_fresh.png"
+        fresh_clip.write_bytes(b"new")
+
+        removed = prune_old_uploads(max_age_days=7)
+        self.assertEqual(removed, 1)
+        self.assertFalse(old_clip.exists())
+        self.assertTrue(fresh_clip.exists())
+
+    def test_updater_check_dirty_guard_and_fast_forward_update(self) -> None:
+        from core import get_version
+        from core.updater import apply_update, check_for_updates, get_repo_info
+
+        self.assertRegex(get_version(), r"^\d+\.\d+\.\d+")
+
+        # Non-git directory returns no_git cleanly
+        non_git = self.tmp_path / "plain_dir"
+        non_git.mkdir()
+        self.assertEqual(check_for_updates(non_git)["status"], "no_git")
+
+        # Create a bare remote + two local clones to test real git fetch & ff-only pull
+        bare = self.tmp_path / "remote.git"
+        work_a = self.tmp_path / "work_a"
+        work_b = self.tmp_path / "work_b"
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "LAI Test",
+            "GIT_AUTHOR_EMAIL": "lai@example.com",
+            "GIT_COMMITTER_NAME": "LAI Test",
+            "GIT_COMMITTER_EMAIL": "lai@example.com",
+        }
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare), str(work_a)], check=True, capture_output=True)
+        (work_a / "VERSION").write_text("0.1.0\n", encoding="utf-8")
+        (work_a / "remote").mkdir()
+        (work_a / "remote" / "infer.py").write_text("# v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(work_a), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init v0.1.0"], cwd=str(work_a), env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "HEAD"], cwd=str(work_a), check=True, capture_output=True)
+
+        subprocess.run(["git", "clone", str(bare), str(work_b)], check=True, capture_output=True)
+        self.assertTrue(get_repo_info(work_b)["is_git"])
+        self.assertEqual(check_for_updates(work_b)["status"], "up_to_date")
+
+        # Push v0.2.0 from work_a modifying remote/infer.py
+        (work_a / "VERSION").write_text("0.2.0\n", encoding="utf-8")
+        (work_a / "remote" / "infer.py").write_text("# v2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(work_a), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "release v0.2.0"], cwd=str(work_a), env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "push"], cwd=str(work_a), check=True, capture_output=True)
+
+        chk = check_for_updates(work_b)
+        self.assertEqual(chk["status"], "update_available")
+        self.assertEqual(chk["remote_version"], "0.2.0")
+        self.assertTrue(chk["remote_changed"])
+
+        # Dirty working tree must block apply_update
+        (work_b / "untracked.txt").write_text("wip", encoding="utf-8")
+        self.assertEqual(apply_update(work_b)["status"], "dirty")
+        (work_b / "untracked.txt").unlink()
+
+        # Clean apply_update fast-forwards to v0.2.0
+        res = apply_update(work_b)
+        self.assertEqual(res["status"], "updated")
+        self.assertEqual((work_b / "VERSION").read_text(encoding="utf-8").strip(), "0.2.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

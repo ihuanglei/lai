@@ -1,0 +1,104 @@
+"""Architectural boundary, syntax, i18n parity, and English-comment guardrails."""
+
+from __future__ import annotations
+
+import ast
+import json
+import py_compile
+import re
+import tokenize
+import unittest
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+FORBIDDEN_UI_IN_CORE = {"rich", "textual", "prompt_toolkit"}
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _iter_project_py_files() -> list[Path]:
+    return sorted(
+        p
+        for p in PROJECT_ROOT.rglob("*.py")
+        if ".venv" not in p.parts and ".lai" not in p.parts and "__pycache__" not in p.parts
+    )
+
+
+class ArchitectureTest(unittest.TestCase):
+    def test_all_python_files_compile(self) -> None:
+        for path in _iter_project_py_files():
+            py_compile.compile(str(path), doraise=True)
+
+    def test_core_and_ui_have_zero_skill_imports(self) -> None:
+        for path in _iter_project_py_files():
+            rel = path.relative_to(PROJECT_ROOT)
+            top = rel.parts[0]
+            if top not in ("core", "ui"):
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        root_mod = alias.name.split(".")[0]
+                        self.assertNotEqual(root_mod, "skills", f"{rel} must not import {alias.name}")
+                        if top == "core":
+                            self.assertNotIn(root_mod, FORBIDDEN_UI_IN_CORE, f"{rel} imports UI pkg {root_mod}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    root_mod = node.module.split(".")[0]
+                    self.assertNotEqual(root_mod, "skills", f"{rel} must not import {node.module}")
+                    if top == "core":
+                        self.assertNotIn(root_mod, FORBIDDEN_UI_IN_CORE, f"{rel} imports UI pkg {root_mod}")
+
+    def test_core_has_no_hardcoded_skill_tool_names(self) -> None:
+        engine_src = (PROJECT_ROOT / "core/engine.py").read_text(encoding="utf-8")
+        for banned in (
+            "cred_request_add",
+            "excel_export_sql",
+            "excel_export_rows",
+            "profile_set_name",
+            "file_write",
+            "file_append",
+        ):
+            self.assertNotIn(banned, engine_src)
+
+        session_src = (PROJECT_ROOT / "core/session.py").read_text(encoding="utf-8")
+        for banned in ("load_skill('profile')", "profile_set_name", "CURDATE", "NOW()"):
+            self.assertNotIn(banned, session_src)
+
+    def test_i18n_parity_and_no_unused_or_missing_keys(self) -> None:
+        en = json.loads((PROJECT_ROOT / "locales/en.json").read_text(encoding="utf-8"))
+        zh = json.loads((PROJECT_ROOT / "locales/zh.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(en.keys()), set(zh.keys()))
+
+        used: set[str] = set()
+        key_re = re.compile(r"""\bt\(\s*["']([a-zA-Z0-9_.-]+)["']""")
+        for path in _iter_project_py_files():
+            if path.relative_to(PROJECT_ROOT).parts[0] == "tests":
+                continue
+            used.update(key_re.findall(path.read_text(encoding="utf-8")))
+        for k in en:
+            if k.startswith("cmd.desc."):
+                used.add(k)
+
+        self.assertEqual(used - set(en.keys()), set(), "Missing i18n keys")
+        self.assertEqual(set(en.keys()) - used, set(), "Unused i18n keys")
+
+    def test_core_and_ui_comments_and_docstrings_are_english(self) -> None:
+        for path in _iter_project_py_files():
+            rel = path.relative_to(PROJECT_ROOT)
+            if rel.parts[0] not in ("core", "ui"):
+                continue
+            src = path.read_text(encoding="utf-8")
+            with open(path, "rb") as fp:
+                for tok in tokenize.tokenize(fp.readline):
+                    if tok.type == tokenize.COMMENT:
+                        self.assertIsNone(CJK_RE.search(tok.string), f"CJK comment in {rel}:{tok.start}")
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    doc = ast.get_docstring(node)
+                    if doc:
+                        self.assertIsNone(CJK_RE.search(doc), f"CJK docstring in {rel}")
+
+
+if __name__ == "__main__":
+    unittest.main()
