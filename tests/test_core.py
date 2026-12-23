@@ -288,18 +288,23 @@ class CoreTest(unittest.TestCase):
         (work_a / "remote" / "infer.py").write_text("# v1\n", encoding="utf-8")
         subprocess.run(["git", "add", "."], cwd=str(work_a), check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "init v0.1.0"], cwd=str(work_a), env=git_env, check=True, capture_output=True)
-        subprocess.run(["git", "push", "-u", "origin", "HEAD"], cwd=str(work_a), check=True, capture_output=True)
+        subprocess.run(["git", "tag", "v0.1.0"], cwd=str(work_a), check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "HEAD", "--tags"], cwd=str(work_a), check=True, capture_output=True)
 
         subprocess.run(["git", "clone", str(bare), str(work_b)], check=True, capture_output=True)
         self.assertTrue(get_repo_info(work_b)["is_git"])
+        self.assertEqual(get_version(work_b), "0.1.0")
         self.assertEqual(check_for_updates(work_b)["status"], "up_to_date")
 
-        # Push v0.2.0 from work_a modifying remote/infer.py
-        (work_a / "VERSION").write_text("0.2.0\n", encoding="utf-8")
+        # Push an untagged commit first -> resolves as 0.1.0+1, then tag v0.2.0
         (work_a / "remote" / "infer.py").write_text("# v2\n", encoding="utf-8")
         subprocess.run(["git", "add", "."], cwd=str(work_a), check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "release v0.2.0"], cwd=str(work_a), env=git_env, check=True, capture_output=True)
         subprocess.run(["git", "push"], cwd=str(work_a), check=True, capture_output=True)
+        self.assertEqual(check_for_updates(work_b)["remote_version"], "0.1.0+1")
+
+        subprocess.run(["git", "tag", "v0.2.0"], cwd=str(work_a), check=True, capture_output=True)
+        subprocess.run(["git", "push", "--tags"], cwd=str(work_a), check=True, capture_output=True)
 
         chk = check_for_updates(work_b)
         self.assertEqual(chk["status"], "update_available")
@@ -311,10 +316,11 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(apply_update(work_b)["status"], "dirty")
         (work_b / "untracked.txt").unlink()
 
-        # Clean apply_update fast-forwards to v0.2.0
+        # Clean apply_update fast-forwards to v0.2.0 (resolved via Git tag without touching VERSION)
         res = apply_update(work_b)
         self.assertEqual(res["status"], "updated")
-        self.assertEqual((work_b / "VERSION").read_text(encoding="utf-8").strip(), "0.2.0")
+        self.assertEqual(res["new_version"], "0.2.0")
+        self.assertEqual(get_version(work_b), "0.2.0")
 
 
 if __name__ == "__main__":

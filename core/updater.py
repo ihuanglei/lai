@@ -26,7 +26,7 @@ def _run_git(args: list[str], repo_dir: Path = PROJECT_ROOT, timeout: int = 30) 
 
 def get_repo_info(repo_dir: Path = PROJECT_ROOT) -> dict[str, Any]:
     """Inspect local version and Git repository state (safe even when not a Git repo)."""
-    version = get_version()
+    version = get_version(repo_dir)
     if not shutil.which("git") or not (repo_dir / ".git").exists():
         return {
             "version": version,
@@ -93,8 +93,7 @@ def check_for_updates(repo_dir: Path = PROJECT_ROOT) -> dict[str, Any]:
             "remote_changed": False,
         }
 
-    ver_proc = _run_git(["show", f"{upstream}:VERSION"], repo_dir)
-    remote_version = ver_proc.stdout.strip() if ver_proc.returncode == 0 and ver_proc.stdout.strip() else info["version"]
+    remote_version = get_version(repo_dir, ref=upstream) or info["version"]
 
     diff_proc = _run_git(["diff", "--name-only", f"HEAD..{upstream}"], repo_dir)
     changed_files = [ln.strip() for ln in diff_proc.stdout.splitlines() if ln.strip()]
@@ -127,13 +126,15 @@ def apply_update(repo_dir: Path = PROJECT_ROOT) -> dict[str, Any]:
         err = (pull.stderr or pull.stdout or "git pull --ff-only failed").strip()
         return {**check, "status": "error", "error": err}
 
-    new_version = get_version()
+    new_version = get_version(repo_dir)
     new_commit = _run_git(["rev-parse", "--short", "HEAD"], repo_dir).stdout.strip()
 
     deps_updated = False
     deps_error = ""
     if check.get("deps_changed"):
         pip_bin = repo_dir / ".venv" / "bin" / "pip"
+        if not pip_bin.is_file():
+            pip_bin = repo_dir / ".venv" / "Scripts" / "pip.exe"
         req_file = repo_dir / "requirements.txt"
         if pip_bin.is_file() and req_file.is_file():
             proc = subprocess.run(
