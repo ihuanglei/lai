@@ -12,7 +12,7 @@
   "pipe.connection_lost": "远程连接中断: {err}",
 
   "engine.interrupted": "已中断本次生成（下次发送自动重连）",
-  "engine.ctx_warning": "当前上下文已有 {chars:,} 字符，接近 {ctx_size:,} token 上限，如回复变慢或报错可运行 /clear。",
+  "engine.ctx_warning": "当前上下文已有 {chars:,} 字符，接近 {ctx_size:,} token 上限，可运行 /compact 压缩上下文或 /clear 清空。",
   "engine.checkpoint_question": "本轮已连续执行 {steps} 步工具调用，是否继续？",
   "engine.checkpoint_continue": "继续执行（再允许 {step_batch} 步）",
   "engine.checkpoint_summarize": "停止调用，立刻基于现有结果总结",
@@ -83,6 +83,7 @@
   "cmd.desc.expand": "切换思考过程默认折叠 / 默认展开",
   "cmd.desc.raw": "切换 Markdown 渲染 / 原始文本",
   "cmd.desc.history": "查看当前对话轮数与字数统计",
+  "cmd.desc.compact": "由模型压缩较早对话以释放上下文（/compact [保留重点]）",
   "cmd.desc.clear": "清空历史对话（保留人设与长期记忆）",
   "cmd.desc.save": "保存本次对话到本地 .md 文件",
   "cmd.desc.lang": "切换界面语言（/lang en | /lang zh）",
@@ -151,6 +152,13 @@
   "cmd.raw.mode_rendered": "Markdown 渲染",
 
   "cmd.history.summary": "当前共 {turns} 轮对话，上下文约 {chars:,} 字符（思考模式: {think}）。",
+  "compact.running": "正在压缩较早的对话上下文...",
+  "compact.nothing": "当前对话还很短，暂不需要压缩。",
+  "compact.empty_summary": "模型返回的压缩摘要为空。",
+  "compact.failed": "上下文压缩失败: {err}",
+  "compact.done": "✓ 已压缩 {count} 条较早消息（{before:,} → {after:,} 字符）。",
+  "compact.auto_done": "⚡ 上下文较长，已自动压缩 {count} 条较早消息（{before:,} → {after:,} 字符）。",
+  "compact.panel_title": "[bold cyan]📦 对话压缩摘要[/bold cyan]",
   "cmd.clear.done": "✓ 已清空对话历史并重新加载长期记忆。",
   "cmd.save.done": "✓ 对话记录已保存到本地: {path}",
 

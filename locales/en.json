@@ -12,7 +12,7 @@
   "pipe.connection_lost": "Remote connection interrupted: {err}",
 
   "engine.interrupted": "Generation interrupted (will reconnect automatically on next message).",
-  "engine.ctx_warning": "Context has reached {chars:,} chars, approaching the {ctx_size:,}-token context limit. Run /clear if responses slow down or fail.",
+  "engine.ctx_warning": "Context has reached {chars:,} chars, approaching the {ctx_size:,}-token context limit. Run /compact or /clear if responses slow down.",
   "engine.checkpoint_question": "Executed {steps} consecutive tool steps in this turn. Continue?",
   "engine.checkpoint_continue": "Continue (allow {step_batch} more steps)",
   "engine.checkpoint_summarize": "Stop tools and summarize current findings now",
@@ -83,6 +83,7 @@
   "cmd.desc.expand": "Toggle auto-expand vs collapsed thinking blocks",
   "cmd.desc.raw": "Toggle Markdown rendering vs raw text",
   "cmd.desc.history": "Show current conversation turns and character count",
+  "cmd.desc.compact": "Summarize older messages to free context (/compact [focus])",
   "cmd.desc.clear": "Clear conversation history (keeps persona and memory)",
   "cmd.desc.save": "Save current conversation to a local .md file",
   "cmd.desc.lang": "Switch UI language (/lang en | /lang zh)",
@@ -151,6 +152,13 @@
   "cmd.raw.mode_rendered": "rendered Markdown",
 
   "cmd.history.summary": "Turns: {turns} · ~{chars:,} context chars (thinking: {think}).",
+  "compact.running": "Compacting earlier conversation context...",
+  "compact.nothing": "Conversation is still short; nothing to compact yet.",
+  "compact.empty_summary": "Model returned an empty compaction summary.",
+  "compact.failed": "Context compaction failed: {err}",
+  "compact.done": "✓ Compacted {count} older messages ({before:,} → {after:,} chars).",
+  "compact.auto_done": "⚡ Auto-compacted {count} older messages ({before:,} → {after:,} chars).",
+  "compact.panel_title": "[bold cyan]📦 Conversation Summary[/bold cyan]",
   "cmd.clear.done": "✓ Conversation history cleared and long-term memory reloaded.",
   "cmd.save.done": "✓ Conversation saved locally to: {path}",
 

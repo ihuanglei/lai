@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+from core.compact import auto_compact_threshold, compact_session
 from core.events import (
     AttachmentsChangedEvent,
     ErrorEvent,
@@ -104,6 +105,23 @@ class AgentEngine:
             prompt_text = t("attach.default_file_prompt")
         if prompt_text:
             content_parts.append(prompt_text)
+
+        # Auto-compact older history before appending the new user turn so the
+        # incoming message and recent turns stay intact while avoiding 16K truncation.
+        chars_before = self.session.total_chars()
+        if chars_before >= auto_compact_threshold(config.CTX_SIZE):
+            compact_res = compact_session(self.session, self.ui, manual=False)
+            if compact_res.compacted:
+                self.ui.on_event(
+                    InfoEvent(
+                        t(
+                            "compact.auto_done",
+                            count=compact_res.compacted_messages,
+                            before=compact_res.before_chars,
+                            after=compact_res.after_chars,
+                        )
+                    )
+                )
 
         user_msg: dict[str, Any] = {"role": "user", "content": "\n\n".join(content_parts)}
         if image_atts:

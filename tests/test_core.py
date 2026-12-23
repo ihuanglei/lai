@@ -322,6 +322,112 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(res["new_version"], "0.2.0")
         self.assertEqual(get_version(work_b), "0.2.0")
 
+    def test_context_compaction_preserves_recent_turns_and_handles_errors(self) -> None:
+        from core.compact import SUMMARY_MARKER, compact_session, split_messages_for_compaction
+
+        session = ChatSession(session="test", remote_dir="/tmp")
+        session.messages.extend(
+            [
+                {"role": "user", "content": "Turn 1: check database " + ("x" * 600)},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "demo_sql", "arguments": {"sql": "SELECT 1"}}}],
+                },
+                {"role": "tool", "tool_name": "demo_sql", "content": "row1,row2 " + ("y" * 800)},
+                {"role": "assistant", "content": "Turn 1 answer: total is 42."},
+                {"role": "user", "content": "Turn 2: analyze report"},
+                {"role": "assistant", "content": "Turn 2 answer: report looks healthy."},
+                {"role": "user", "content": "Turn 3: follow up"},
+                {"role": "assistant", "content": "Turn 3 answer: done."},
+            ]
+        )
+
+        # Keep 2 recent turns -> Turn 1 (including its tool_calls/tool pair) goes to old_msgs
+        sys_msg, old_msgs, recent_msgs = split_messages_for_compaction(
+            session.messages, keep_recent_turns=2, manual=False
+        )
+        self.assertIsNotNone(sys_msg)
+        self.assertEqual(len(old_msgs), 4)
+        self.assertEqual(recent_msgs[0]["content"], "Turn 2: analyze report")
+
+        ui = HeadlessUIAdapter()
+
+        # Error during compaction must leave session.messages untouched
+        class FailingPipe:
+            def connect(self, progress_runner=None):
+                raise RuntimeError("network down")
+
+        before_snapshot = list(session.messages)
+        session.remote_pipe = FailingPipe()
+        err_res = compact_session(session, ui, manual=True)
+        self.assertFalse(err_res.compacted)
+        self.assertEqual(err_res.reason, "error")
+        self.assertEqual(session.messages, before_snapshot)
+
+        # Successful compaction replaces old turns with summary + ack, preserving recent turns
+        captured_payloads: list[dict] = []
+
+        class SummaryPipe:
+            def connect(self, progress_runner=None):
+                pass
+
+            def stream_chat(self, payload, progress_runner=None):
+                captured_payloads.append(payload)
+                yield {"type": "content", "text": "- Checked database, total = 42."}
+                yield {"type": "done"}
+
+        session.remote_pipe = SummaryPipe()
+        ok_res = compact_session(session, ui, focus="keep totals", manual=True)
+        self.assertTrue(ok_res.compacted)
+        self.assertLess(ok_res.after_chars, ok_res.before_chars)
+        self.assertFalse(captured_payloads[0]["think"])
+        self.assertNotIn("tools", captured_payloads[0])
+        self.assertEqual(session.messages[0]["role"], "system")
+        self.assertTrue(session.messages[1]["content"].startswith(SUMMARY_MARKER))
+        self.assertEqual(session.messages[2]["role"], "assistant")
+        self.assertEqual(session.messages[3]["content"], "Turn 2: analyze report")
+        self.assertEqual(session.messages[-1]["content"], "Turn 3 answer: done.")
+
+    def test_engine_auto_compacts_when_context_exceeds_threshold(self) -> None:
+        from core.compact import SUMMARY_MARKER
+
+        session = ChatSession(session="test", remote_dir="/tmp")
+        # Build 3 prior turns large enough to exceed auto_compact_threshold
+        for idx in range(1, 4):
+            session.messages.append({"role": "user", "content": f"Old question {idx}: " + ("a" * 6000)})
+            session.messages.append({"role": "assistant", "content": f"Old answer {idx}: " + ("b" * 6000)})
+
+        class AutoCompactPipe:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def connect(self, progress_runner=None):
+                pass
+
+            def stream_chat(self, payload, progress_runner=None):
+                self.calls += 1
+                if self.calls == 1:
+                    # Compaction call (think=False)
+                    yield {"type": "content", "text": "- Summarized Turn 1."}
+                    yield {"type": "done"}
+                else:
+                    # Actual user turn
+                    yield {"type": "content", "text": "Fresh answer after auto-compact."}
+                    yield {"type": "done"}
+
+        pipe = AutoCompactPipe()
+        session.remote_pipe = pipe
+        ui = HeadlessUIAdapter()
+        engine = AgentEngine(session, ui)
+
+        ans = engine.run_turn("Brand new question")
+        self.assertEqual(ans, "Fresh answer after auto-compact.")
+        self.assertEqual(pipe.calls, 2)
+        self.assertTrue(session.messages[1]["content"].startswith(SUMMARY_MARKER))
+        self.assertEqual(session.messages[-2]["content"], "Brand new question")
+        self.assertEqual(session.messages[-1]["content"], "Fresh answer after auto-compact.")
+
 
 if __name__ == "__main__":
     unittest.main()

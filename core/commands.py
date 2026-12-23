@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.compact import compact_session
 from core.events import (
     AttachmentsChangedEvent,
     ClearViewEvent,
@@ -520,6 +521,34 @@ def cmd_history(session: ChatSession, ui: UIAdapter, arg: str) -> None:
                 chars=session.total_chars(),
                 think=think,
             )
+        )
+    )
+
+
+@commands.register("/compact", "cmd.desc.compact")
+def cmd_compact(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+    res = compact_session(session, ui, focus=arg, manual=True)
+    if res.reason == "nothing_to_compact":
+        ui.on_event(InfoEvent(t("compact.nothing")))
+        return
+    if not res.compacted:
+        ui.on_event(ErrorEvent(t("compact.failed", err=res.error or t("stream.remote_error"))))
+        return
+    ui.on_event(
+        InfoEvent(
+            t(
+                "compact.done",
+                count=res.compacted_messages,
+                before=res.before_chars,
+                after=res.after_chars,
+            )
+        )
+    )
+    ui.on_event(
+        PanelEvent(
+            title=t("compact.panel_title"),
+            body=res.summary,
+            markdown=True,
         )
     )
 
