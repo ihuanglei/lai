@@ -1,48 +1,10 @@
 # LAI · Local AI
 
-基于 Google Colab **L4 (24GB VRAM)** + **Ollama** + **本地解耦 Agent 引擎**的私有推理助手：
+**LAI（Local AI）** 是一个运行在本地终端的私有 AI Agent：算力跑在你的 Google Colab GPU（Ollama）上，而**工具执行、数据库查询、文件读写、长期记忆与对话日志全部留在本机**。
 
-- **数据安全**：远程 Ollama 仅监听 `127.0.0.1:11434`，不开公网端口；数据库凭证（`.secrets.json` `0600`）、人设与守则（`.lai/LAI.md` / `.lai/AGENTS.md`）、长期记忆（`.lai/MEMORY.md`）、按天日志（`.lai/logs/`）和导出的 Excel（`.lai/exports/`）全部留在本机。
-- **Core 与 UI 彻底解耦**：`core/` 纯标准库事件驱动，零 UI 依赖；`ui/tui/` 基于 Textual 实现现代全屏终端界面，未来可平级扩展 `ui/web/`。
-- **多模态与附件**：支持 `Ctrl+V` / `/paste` 粘贴剪贴板截图或文件、直接拖入本地图片/文档，通过 Ollama 原生多模态协议发送。
-- **官方规范 Skills**：`skills/` 按 Anthropic / Antigravity 目录结构组织，支持渐进式 `load_skill` 动态加载与 `requires:` 级联解锁。
-
-## 目录结构
-
-```text
-lai/
-├── lai.sh                 # 本地统一入口（start / sync / chat / tui / ask / status / usage / stop）
-├── config.py              # 全局共享配置（默认 L4 35B 模型、端口与参数）
-├── requirements.txt       # 本地虚拟环境依赖
-├── .env.example           # 本地配置模板
-├── locales/               # 界面多语言词条（en / zh，默认 en）
-├── remote/                # 上传到 Colab GPU 容器运行的脚本
-│   ├── init_model.py      # 安装 Ollama + 拉取模型 + 预热 GPU
-│   ├── infer.py           # Colab 127.0.0.1:11434 推理桥梁（支持 --stdio 长连与多模态）
-│   └── colab_runner.ipynb # 网页版 Colab 备用入口
-├── core/                  # 纯核心引擎（零 UI 依赖，零具体 Skill 依赖）
-│   ├── workspace.py       # .lai/ 工作区路径与本地打开/下载辅助
-│   ├── skills.py          # SkillRegistry（渐进式加载、模块缓存、Skill 斜杠命令）
-│   ├── attachments.py     # 原生多模态图片/纯文本附件与 macOS 剪贴板捕获
-│   ├── commands.py        # UI 无关原生斜杠命令注册表
-│   ├── events.py          # 结构化事件协议
-│   ├── i18n.py            # 纯标准库国际化
-│   ├── protocols.py       # UIAdapter 抽象基类 & HeadlessUIAdapter
-│   ├── pipe.py            # PersistentColabPipe（单条 SSH 常驻管道 + stderr 异步排空）
-│   ├── session.py         # ChatSession（状态、LAI.md/AGENTS.md/MEMORY.md、按天日志）
-│   ├── updater.py         # 版本号读取与 Git fast-forward 自动更新
-│   └── engine.py          # AgentEngine（通用多步 Tool Calling 循环）
-├── skills/                # 完全可插拔技能层（私有技能可放 `.lai/skills/`，自动加载且不入库）
-│   ├── credentials/       # 本地凭证中心（脱敏别名 + 通用表单录入 + /cred 命令）
-│   ├── db/                # 本地只读数据库（SQLite / MySQL / PostgreSQL，会话级只读事务）
-│   ├── excel/             # SQL 本地直导 .xlsx / .csv（明细 0 上云）
-│   ├── files/             # 双重沙箱（代码白名单 + macOS sandbox-exec + rg/grep/Python 检索）
-│   ├── profile/           # 助手名称、人设、工作守则与长期记忆专用维护技能
-│   └── search/            # 联网搜索与网页正文抓取（SSRF 防护）
-├── tests/                 # 自动化单元测试（python -m unittest discover -s tests -v）
-└── ui/                    # 可插拔前端层
-    └── tui/               # Textual 全屏终端版（python -m ui.tui）
-```
+- **本地优先、数据零上云**：远端 Ollama 仅监听 `127.0.0.1`，通过 `colab ssh` 私有通道通信；凭证、记忆、日志与导出的 Excel 全程不离开本机。
+- **全屏终端 TUI**：支持流式 Markdown、可折叠思考过程、多模态贴图/拖入文件（`Ctrl+V` / `/attach`），以及内置 `/start`、`/stop`、`/update` 一站式管理。
+- **可插拔 Skills 架构**：内置本地文件沙箱、只读数据库查询、Excel 导出、联网搜索与助手档案管理，也支持在 `.lai/skills/` 下扩展私有技能。
 
 ## 快速开始
 
