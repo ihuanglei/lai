@@ -334,9 +334,16 @@ def cmd_start(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         ui.on_event(WarningEvent(t("cmd.start.invalid_gpu", gpu=arg.strip())))
         return
 
-    lai_sh = Path(__file__).resolve().parent.parent / "lai.sh"
-    if not lai_sh.is_file():
-        ui.on_event(ErrorEvent(t("cmd.start.missing_script", path=str(lai_sh))))
+    root = Path(__file__).resolve().parent.parent
+    if os.name == "nt":
+        launcher = root / "lai.ps1"
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher), "start", gpu]
+    else:
+        launcher = root / "lai.sh"
+        cmd = ["bash", str(launcher), "start", gpu]
+
+    if not launcher.is_file():
+        ui.on_event(ErrorEvent(t("cmd.start.missing_script", path=str(launcher))))
         return
 
     session.get_pipe().close()
@@ -346,7 +353,7 @@ def cmd_start(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         env = dict(os.environ)
         env["LAI_SESSION"] = session.session
         proc = subprocess.Popen(
-            ["bash", str(lai_sh), "start", gpu],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

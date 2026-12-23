@@ -46,6 +46,30 @@ lai/
 
 ## 快速开始
 
+### 方式一：一键安装（推荐）
+
+**macOS / Linux**：
+```bash
+curl -fsSL https://raw.githubusercontent.com/ihuanglei/lai/main/install.sh | bash
+```
+
+**Windows (PowerShell)**：
+```powershell
+irm https://raw.githubusercontent.com/ihuanglei/lai/main/install.ps1 | iex
+```
+
+安装完成后即可在任意目录使用全局 `lai` 命令：
+
+```bash
+lai chat      # 打开全屏 TUI（离线时可直接在 TUI 内输入 /start 启动 Colab）
+lai start     # 启动 Colab L4 实例并初始化 Ollama（T4 可传 lai start T4）
+lai usage     # 查看 Colab 计算单元余额
+lai update    # 检查并拉取最新版本
+lai stop      # 用完释放 Colab 实例（停扣计算单元）
+```
+
+### 方式二：手动克隆运行
+
 ```bash
 # 1. 本地创建虚拟环境并安装依赖
 python3 -m venv .venv
