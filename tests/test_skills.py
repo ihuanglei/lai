@@ -149,6 +149,177 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(rss_res[0]["url"], "https://www.gov.cn/2027-holiday")
         self.assertIn("调休", rss_res[0]["snippet"])
 
+    def test_weather_skill_discovery_parsing_and_fallback(self) -> None:
+        from unittest.mock import patch
+
+        from core.skills import SkillRegistry
+        from skills.weather.scripts import weather_tools
+
+        reg = SkillRegistry()
+        weather_skill = next((s for s in reg.skills if s.name == "weather"), None)
+        self.assertIsNotNone(weather_skill)
+        assert weather_skill is not None
+        self.assertEqual(weather_skill.title, "天气查询")
+
+        # Load skill and verify tool registration, confirm=false, and display label
+        load_out = json.loads(reg.execute("load_skill", {"skill_name": "weather"}))
+        self.assertEqual(load_out["status"], "activated")
+        tool_spec = reg.get_tool("get_weather")
+        self.assertIsNotNone(tool_spec)
+        assert tool_spec is not None
+        self.assertFalse(tool_spec.requires_confirm)
+        self.assertEqual(reg.tool_display_name("get_weather", {"city": "北京"}), "查询天气 (北京)")
+
+        # Mock Open-Meteo geocoding + forecast (also tests stripping trailing "市")
+        def fake_get_json(url: str, timeout: int = 12) -> dict:
+            if "geocoding-api.open-meteo.com" in url:
+                if "%E5%8C%97%E4%BA%AC%E5%B8%82" in url:
+                    return {"results": []}
+                return {
+                    "results": [
+                        {
+                            "name": "北京",
+                            "admin1": "北京",
+                            "country": "中国",
+                            "latitude": 39.9042,
+                            "longitude": 116.4074,
+                        }
+                    ]
+                }
+            return {
+                "timezone": "Asia/Shanghai",
+                "current": {
+                    "time": "2026-12-24T09:30",
+                    "temperature_2m": 3.5,
+                    "apparent_temperature": 0.2,
+                    "relative_humidity_2m": 40,
+                    "weather_code": 0,
+                    "wind_speed_10m": 12.6,
+                    "wind_direction_10m": 350,
+                },
+                "daily": {
+                    "time": ["2026-12-24", "2026-12-25"],
+                    "weather_code": [0, 61],
+                    "temperature_2m_max": [6.0, 4.0],
+                    "temperature_2m_min": [-4.0, -5.0],
+                    "precipitation_probability_max": [5, 70],
+                },
+            }
+
+        with patch.object(weather_tools, "_http_get_json", side_effect=fake_get_json):
+            res = weather_tools.get_weather("北京市", days=2)
+
+        self.assertEqual(res["source"], "open-meteo")
+        self.assertEqual(res["location"]["name"], "北京, 中国")
+        self.assertEqual(res["current"]["condition"], "晴")
+        self.assertEqual(res["current"]["wind_direction"], "北风")
+        self.assertEqual(len(res["daily"]), 2)
+        self.assertEqual(res["daily"][1]["condition"], "小雨")
+
+        # Fallback to wttr.in when Open-Meteo raises an error
+        def fake_fallback(url: str, timeout: int = 12) -> dict:
+            if "open-meteo.com" in url:
+                raise RuntimeError("timeout")
+            return {
+                "nearest_area": [{"areaName": [{"value": "Shanghai"}], "country": [{"value": "China"}]}],
+                "current_condition": [
+                    {
+                        "temp_C": "11",
+                        "FeelsLikeC": "10",
+                        "humidity": "62",
+                        "windspeedKmph": "15",
+                        "winddir16Point": "NE",
+                        "lang_zh": [{"value": "多云"}],
+                    }
+                ],
+                "weather": [
+                    {
+                        "date": "2026-12-24",
+                        "mintempC": "6",
+                        "maxtempC": "13",
+                        "hourly": [{"chanceofrain": "20", "lang_zh": [{"value": "多云"}]}],
+                    }
+                ],
+            }
+
+        with patch.object(weather_tools, "_http_get_json", side_effect=fake_fallback):
+            fb = weather_tools.get_weather("上海", days=1)
+
+        self.assertEqual(fb["source"], "wttr.in")
+        self.assertEqual(fb["current"]["condition"], "多云")
+        self.assertEqual(fb["daily"][0]["temp_max_c"], "13")
+
+    def test_calendar_skill_lunar_holidays_and_countdown(self) -> None:
+        import datetime
+        from unittest.mock import patch
+
+        from core.skills import SkillRegistry
+        from skills.calendar.scripts import calendar_tools
+
+        reg = SkillRegistry()
+        cal_skill = next((s for s in reg.skills if s.name == "calendar"), None)
+        self.assertIsNotNone(cal_skill)
+        assert cal_skill is not None
+        self.assertEqual(cal_skill.title, "日历与节假日")
+        self.assertEqual(json.loads(reg.execute("load_skill", {"skill_name": "calendar"}))["status"], "activated")
+
+        # Verify known Chinese New Year dates via built-in lunar table
+        cny_2026 = calendar_tools.solar_to_lunar(datetime.date(2026, 2, 17))
+        self.assertEqual((cny_2026["year"], cny_2026["month"], cny_2026["day"]), (2026, 1, 1))
+        self.assertEqual(cny_2026["zodiac"], "马")
+        self.assertEqual(calendar_tools.lunar_to_solar(2027, 1, 1), datetime.date(2027, 2, 6))
+
+        # Mock offline/unpublished holiday fetch -> should return reference_festivals
+        with patch.object(calendar_tools, "_fetch_holiday_json", return_value=None):
+            info = calendar_tools.calendar_date_info("2026-02-17")
+            self.assertIn("春节", info["festivals"])
+            self.assertIn("正月初一", info["lunar"])
+
+            hol = calendar_tools.calendar_holidays(2027)
+            self.assertFalse(hol["published"])
+            cny_ref = next(f for f in hol["reference_festivals"] if f["name"] == "春节")
+            self.assertEqual(cny_ref["date"], "2027-02-06")
+
+            cd = calendar_tools.calendar_countdown("春节")
+            self.assertGreaterEqual(cd["days_remaining"], 0)
+            self.assertEqual(cd["label"], "春节")
+
+    def test_todo_skill_crud_and_markdown_persistence(self) -> None:
+        from core.skills import SkillRegistry
+        from skills.todo.scripts import todo_tools
+
+        reg = SkillRegistry()
+        todo_skill = next((s for s in reg.skills if s.name == "todo"), None)
+        self.assertIsNotNone(todo_skill)
+        assert todo_skill is not None
+        self.assertEqual(todo_skill.title, "本地待办")
+        self.assertEqual(json.loads(reg.execute("load_skill", {"skill_name": "todo"}))["status"], "activated")
+
+        r1 = todo_tools.todo_add("提交周报", due="2026-12-26", priority="P1", tags="work")
+        r2 = todo_tools.todo_add("买咖啡豆 #life", priority="P3")
+        self.assertEqual(r1["item"]["id"], 1)
+        self.assertEqual(r2["item"]["id"], 2)
+        self.assertIn("life", r2["item"]["tags"])
+
+        # Open list sorts P1 before P3; tag filter works
+        open_all = todo_tools.todo_list(status="open")
+        self.assertEqual(open_all["open_count"], 2)
+        self.assertEqual([it["id"] for it in open_all["items"]], [1, 2])
+        work_only = todo_tools.todo_list(status="open", tag="work")
+        self.assertEqual([it["id"] for it in work_only["items"]], [1])
+
+        # Complete #1, verify done list & Markdown persistence
+        comp = todo_tools.todo_complete(1, done=True)
+        self.assertEqual(comp["status"], "completed")
+        self.assertEqual(todo_tools.todo_list(status="done")["done_count"], 1)
+        md_text = todo_tools.get_todo_file().read_text(encoding="utf-8")
+        self.assertIn("- [x] #1 [P1] [due: 2026-12-26] 提交周报 #work", md_text)
+
+        # Remove #2
+        rem = todo_tools.todo_remove(2)
+        self.assertEqual(rem["status"], "removed")
+        self.assertEqual(todo_tools.todo_list(status="all")["open_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
