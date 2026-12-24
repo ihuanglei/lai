@@ -127,7 +127,19 @@ def pull_and_warmup(model: str, host: str, port: int, ctx_size: int) -> None:
 
     log(f"正在拉取模型: {model}")
     t0 = time.time()
-    subprocess.check_call(["ollama", "pull", model], env=env)
+    last_err: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            subprocess.check_call(["ollama", "pull", model], env=env)
+            last_err = None
+            break
+        except subprocess.CalledProcessError as exc:
+            last_err = exc
+            if attempt < 3:
+                log(f"模型拉取第 {attempt} 次失败，3 秒后自动重试...")
+                time.sleep(3)
+    if last_err is not None:
+        raise last_err
     log(f"模型拉取完成（耗时 {time.time() - t0:.1f}s）")
 
     # Warm up and load model weights into GPU VRAM

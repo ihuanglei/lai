@@ -71,3 +71,9 @@ class LanguageChangedEvent:
 @dataclass(frozen=True)
 class AttachmentsChangedEvent:
     count: int
+
+
+@dataclass(frozen=True)
+class SessionResumedEvent:
+    title: str
+    turns: int

@@ -15,6 +15,7 @@ from core.events import (
     InfoEvent,
     LanguageChangedEvent,
     PanelEvent,
+    SessionResumedEvent,
     ThinkingEvent,
     ToolResultEvent,
     ToolStartEvent,
@@ -85,6 +86,8 @@ class TextualUIAdapter(UIAdapter):
             self._call_ui(self._app.refresh_localized_chrome)
         elif isinstance(event, AttachmentsChangedEvent):
             self._call_ui(self._app.refresh_attachment_bar)
+        elif isinstance(event, SessionResumedEvent):
+            self._call_ui(self._app.replay_session_messages)
 
     def run_with_progress(self, label: str, fn: Callable[[], T]) -> T:
         token = self._call_ui(self._app.push_progress, label, track_elapsed=True)

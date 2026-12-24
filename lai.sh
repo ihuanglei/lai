@@ -2,10 +2,11 @@
 # Drive Colab GPU + Ollama inference locally via google-colab-cli (127.0.0.1 only, no public port)
 #
 # Usage:
+#   ./lai.sh [-c] [doc.md ...]                 Launch full-screen Textual TUI (default; -c continues last chat)
 #   ./lai.sh start [L4|T4]                     Start Colab runtime (default L4), install Ollama, pull model
 #   ./lai.sh sync [L4|T4]                      Reuse existing session (default L4): upload scripts & run init_model.py
-#   ./lai.sh chat [doc.md ...]                 Launch full-screen Textual TUI chat (alias of `tui`)
-#   ./lai.sh tui [doc.md ...]                  Launch full-screen Textual TUI chat
+#   ./lai.sh chat|tui [-c] [doc.md ...]        Explicit alias for launching Textual TUI
+#   ./lai.sh connect feishu [start|stop|...]   Connect LAI to Feishu via WebSocket (no public IP needed)
 #   cat doc.md | ./lai.sh ask "instruction"    Pipe local .md text for inference (never touches Colab disk)
 #   ./lai.sh ask-file doc.md "inst" [out]      Run inference on a local file, optionally save output locally
 #   ./lai.sh status                            Check remote GPU VRAM and Ollama status
@@ -14,6 +15,7 @@
 #   ./lai.sh stop                              Release Colab runtime (stops compute unit billing)
 #   ./lai.sh version                           Show current LAI version
 #   ./lai.sh update [--check]                  Check or update LAI from Git remote (like `agy update`)
+#   ./lai.sh help                              Show this help message
 
 set -euo pipefail
 
@@ -22,8 +24,8 @@ SESSION="${LAI_SESSION:-lai}"
 REMOTE_DIR="/content/lai"
 
 usage() {
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
-  exit 1
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  exit 0
 }
 
 require_colab() {
@@ -46,7 +48,7 @@ resolve_preset() {
       RESOLVED_MODEL="hf.co/unsloth/Qwen3.5-35B-A3B-GGUF:UD-IQ4_XS"
       RESOLVED_CTX="${RESOLVED_CTX:-16384}"
     else
-      RESOLVED_MODEL="hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M"
+      RESOLVED_MODEL="qwen3:8b"
       RESOLVED_CTX="${RESOLVED_CTX:-8192}"
     fi
   else
@@ -82,6 +84,14 @@ cmd_start() {
   echo "[lai] 4/4 初始化 Ollama 并加载模型 (model=${RESOLVED_MODEL}, ctx=${RESOLVED_CTX})"
   run_remote_init
 
+  if [[ "${LAI_SKIP_PIPE_DAEMON:-0}" != "1" ]]; then
+    local py_bin="python3"
+    if [[ -x "${SCRIPT_DIR}/.venv/bin/python" ]]; then
+      py_bin="${SCRIPT_DIR}/.venv/bin/python"
+    fi
+    PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" -m core.pipe_daemon start -s "$SESSION" --remote-dir "$REMOTE_DIR" || true
+  fi
+
   echo ""
   echo "[lai] 就绪！现在可以开始对话或推理："
   echo "  ./lai.sh chat"
@@ -89,15 +99,46 @@ cmd_start() {
   echo "  ./lai.sh stop   # 用完记得释放计算单元"
 }
 
+detect_remote_gpu() {
+  local raw
+  raw="$(colab ssh -s "$SESSION" -- "nvidia-smi --query-gpu=name --format=csv,noheader" 2>/dev/null || true)"
+  if printf "%s" "$raw" | grep -qi "T4"; then
+    echo "T4"
+  elif printf "%s" "$raw" | grep -qi "A100"; then
+    echo "A100"
+  elif printf "%s" "$raw" | grep -qi "L4"; then
+    echo "L4"
+  else
+    echo ""
+  fi
+}
+
 cmd_sync() {
-  local gpu="${1:-L4}"
+  local gpu="${1:-}"
+  if [[ -z "$gpu" ]]; then
+    gpu="$(detect_remote_gpu)"
+    if [[ -n "$gpu" ]]; then
+      echo "[lai] 自动检测到远程 GPU: ${gpu}"
+    else
+      gpu="L4"
+      echo "[lai] 未能自动识别远程 GPU，默认使用: ${gpu}（可手动传 /sync T4）"
+    fi
+  fi
   resolve_preset "$gpu"
 
-  echo "[lai] 同步脚本到已有会话 ${SESSION}:${REMOTE_DIR}"
+  echo "[lai] 同步脚本到已有会话 ${SESSION}:${REMOTE_DIR} (gpu=${gpu})"
   upload_scripts
 
   echo "[lai] 初始化 Ollama 并加载模型 (model=${RESOLVED_MODEL}, ctx=${RESOLVED_CTX})"
   run_remote_init
+
+  if [[ "${LAI_SKIP_PIPE_DAEMON:-0}" != "1" ]]; then
+    local py_bin="python3"
+    if [[ -x "${SCRIPT_DIR}/.venv/bin/python" ]]; then
+      py_bin="${SCRIPT_DIR}/.venv/bin/python"
+    fi
+    PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" -m core.pipe_daemon start -s "$SESSION" --remote-dir "$REMOTE_DIR" || true
+  fi
 }
 
 cmd_ask() {
@@ -146,10 +187,6 @@ cmd_ask_file() {
   fi
 }
 
-cmd_chat() {
-  cmd_tui "$@"
-}
-
 cmd_tui() {
   local py_bin="python3"
   if [[ -x "${SCRIPT_DIR}/.venv/bin/python" ]]; then
@@ -171,6 +208,11 @@ cmd_logs() {
 }
 
 cmd_stop() {
+  local py_bin="python3"
+  if [[ -x "${SCRIPT_DIR}/.venv/bin/python" ]]; then
+    py_bin="${SCRIPT_DIR}/.venv/bin/python"
+  fi
+  PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" -m core.pipe_daemon stop -s "$SESSION" >/dev/null 2>&1 || true
   echo "[lai] 正在释放 Colab 会话: ${SESSION}"
   colab stop -s "$SESSION"
   echo "[lai] 已释放，计算单元停止计费。"
@@ -192,30 +234,47 @@ cmd_update() {
   PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" -m core.updater "$@"
 }
 
+cmd_connect() {
+  local py_bin="python3"
+  if [[ -x "${SCRIPT_DIR}/.venv/bin/python" ]]; then
+    py_bin="${SCRIPT_DIR}/.venv/bin/python"
+  fi
+  PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" -m connectors.cli "$@"
+}
+
 main() {
   local subcmd="${1:-}"
-  [[ -z "$subcmd" ]] && usage
-  shift
+  if [[ -z "$subcmd" ]]; then
+    cmd_tui
+    exit $?
+  fi
 
   case "$subcmd" in
+    help|-h|--help)       usage ;;
     version|-v|--version) cmd_version; exit 0 ;;
-    update)               cmd_update "$@"; exit $? ;;
+    update)               shift; cmd_update "$@"; exit $? ;;
+    connect)              shift; cmd_connect "$@"; exit $? ;;
+    chat|tui)             shift; cmd_tui "$@"; exit $? ;;
   esac
 
-  require_colab
-
   case "$subcmd" in
-    start)    cmd_start "$@" ;;
-    sync)     cmd_sync "$@" ;;
-    chat)     cmd_chat "$@" ;;
-    tui)      cmd_tui "$@" ;;
-    ask)      cmd_ask "$@" ;;
-    ask-file) cmd_ask_file "$@" ;;
-    status)   cmd_status "$@" ;;
-    usage)    cmd_usage "$@" ;;
-    logs)     cmd_logs "$@" ;;
-    stop)     cmd_stop "$@" ;;
-    *)        usage ;;
+    start)    shift; require_colab; cmd_start "$@" ;;
+    sync)     shift; require_colab; cmd_sync "$@" ;;
+    ask)      shift; require_colab; cmd_ask "$@" ;;
+    ask-file) shift; require_colab; cmd_ask_file "$@" ;;
+    status)   shift; require_colab; cmd_status "$@" ;;
+    usage)    shift; require_colab; cmd_usage "$@" ;;
+    logs)     shift; require_colab; cmd_logs "$@" ;;
+    stop)     shift; require_colab; cmd_stop "$@" ;;
+    -*)       cmd_tui "$@" ;;
+    *)
+      if [[ -e "$subcmd" ]]; then
+        cmd_tui "$@"
+      else
+        echo "[lai] 未知命令或文件不存在: ${subcmd}（输入 ./lai.sh help 查看帮助）" >&2
+        exit 1
+      fi
+      ;;
   esac
 }
 

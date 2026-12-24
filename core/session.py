@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import datetime
+import json
+import os
 import re
+import secrets
 import shlex
 import time
 import urllib.parse
@@ -88,6 +91,43 @@ def get_logs_dir() -> Path:
     d = get_workspace_dir() / "logs"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def get_sessions_dir() -> Path:
+    d = get_workspace_dir() / "sessions"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _new_session_id() -> str:
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"{ts}_{secrets.token_hex(2)}"
+
+
+def list_saved_sessions(limit: int = 10) -> list[dict[str, Any]]:
+    """Return metadata of saved conversations in the current workspace, newest first."""
+    sdir = get_sessions_dir()
+    items: list[dict[str, Any]] = []
+    for fpath in sdir.glob("*.json"):
+        if fpath.name == "latest.json":
+            continue
+        try:
+            data = json.loads(fpath.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not data.get("messages"):
+                continue
+            items.append(
+                {
+                    "session_id": str(data.get("session_id") or fpath.stem),
+                    "title": str(data.get("title") or "(untitled)"),
+                    "turns": int(data.get("turns", 0)),
+                    "updated_at": str(data.get("updated_at", "")),
+                    "chars": int(data.get("chars", 0)),
+                }
+            )
+        except Exception:
+            continue
+    items.sort(key=lambda it: it["updated_at"], reverse=True)
+    return items[: max(1, limit)]
 
 
 def get_daily_log_file(date_str: str | None = None) -> Path:
@@ -299,6 +339,8 @@ class ChatSession:
     _profile_mtimes: tuple[float, float, float] = (0.0, 0.0, 0.0)
     remote_pipe: PersistentColabPipe | None = None
     last_exported_file: Path | None = None
+    session_id: str = field(default_factory=_new_session_id)
+    persist: bool = True
 
     def __post_init__(self) -> None:
         self.refresh_system_prompt(reset_messages=True)
@@ -395,6 +437,112 @@ class ChatSession:
         self.refresh_system_prompt(reset_messages=True)
         self.pending_attachments.clear()
         self.thinking_history.clear()
+        self.session_id = _new_session_id()
+
+    def save_state(self, *, max_keep: int = 30) -> Path | None:
+        """Persist the current conversation messages to `.lai/sessions/<session_id>.json`."""
+        if not self.persist:
+            return None
+        body: list[dict[str, Any]] = []
+        for msg in self.messages[1:]:
+            if not isinstance(msg, dict):
+                continue
+            # Drop transient raw image base64 payloads when saving to disk
+            cleaned = {k: v for k, v in msg.items() if k != "images"}
+            body.append(cleaned)
+        if not body:
+            return None
+
+        title = ""
+        for msg in body:
+            if msg.get("role") == "user":
+                raw = str(msg.get("content", "")).strip()
+                if raw and not raw.startswith("[Conversation Summary]"):
+                    first_line = raw.splitlines()[0].strip()
+                    title = (first_line[:60] + "...") if len(first_line) > 60 else first_line
+                    break
+        if not title:
+            title = "(conversation)"
+
+        sdir = get_sessions_dir()
+        now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        payload = {
+            "session_id": self.session_id,
+            "updated_at": now_iso,
+            "title": title,
+            "turns": self.user_turns(),
+            "chars": sum(len(str(m.get("content", ""))) for m in body),
+            "messages": body,
+        }
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+        target = sdir / f"{self.session_id}.json"
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(serialized, encoding="utf-8")
+        os.replace(tmp, target)
+
+        latest = sdir / "latest.json"
+        latest_tmp = sdir / "latest.json.tmp"
+        latest_tmp.write_text(
+            json.dumps({"session_id": self.session_id, "updated_at": now_iso}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(latest_tmp, latest)
+
+        # Prune oldest session files beyond max_keep
+        all_files = sorted(
+            (p for p in sdir.glob("*.json") if p.name != "latest.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old_file in all_files[max_keep:]:
+            try:
+                old_file.unlink()
+            except OSError:
+                pass
+        return target
+
+    def resume_session(self, session_id: str | None = None) -> dict[str, Any] | None:
+        """Restore a saved conversation from `.lai/sessions/`, preserving the live system prompt."""
+        sdir = get_sessions_dir()
+        target_id = (session_id or "").strip()
+        if not target_id:
+            latest = sdir / "latest.json"
+            if latest.is_file():
+                try:
+                    target_id = str(json.loads(latest.read_text(encoding="utf-8")).get("session_id", "")).strip()
+                except Exception:
+                    target_id = ""
+            if not target_id:
+                saved = list_saved_sessions(limit=1)
+                if not saved:
+                    return None
+                target_id = saved[0]["session_id"]
+
+        target_path = sdir / f"{target_id}.json"
+        if not target_path.is_file():
+            return None
+        try:
+            data = json.loads(target_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+        saved_msgs = data.get("messages")
+        if not isinstance(saved_msgs, list) or not saved_msgs:
+            return None
+
+        self.registry.reset_active()
+        self.refresh_system_prompt(reset_messages=True)
+        self.pending_attachments.clear()
+        self.thinking_history.clear()
+        self.messages.extend(m for m in saved_msgs if isinstance(m, dict) and m.get("role"))
+        self.session_id = str(data.get("session_id") or target_id)
+        return {
+            "session_id": self.session_id,
+            "title": str(data.get("title") or "(conversation)"),
+            "turns": self.user_turns(),
+            "updated_at": str(data.get("updated_at", "")),
+        }
 
     def attach_paths(self, raw_path: str) -> tuple[list[Attachment], list[str]]:
         """Queue one or more local image/document files as pending attachments."""

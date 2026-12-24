@@ -42,11 +42,13 @@ class ArchitectureTest(unittest.TestCase):
                         self.assertNotEqual(root_mod, "skills", f"{rel} must not import {alias.name}")
                         if top == "core":
                             self.assertNotIn(root_mod, FORBIDDEN_UI_IN_CORE, f"{rel} imports UI pkg {root_mod}")
+                            self.assertNotEqual(root_mod, "connectors", f"{rel} must not import {alias.name}")
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     root_mod = node.module.split(".")[0]
                     self.assertNotEqual(root_mod, "skills", f"{rel} must not import {node.module}")
                     if top == "core":
                         self.assertNotIn(root_mod, FORBIDDEN_UI_IN_CORE, f"{rel} imports UI pkg {root_mod}")
+                        self.assertNotEqual(root_mod, "connectors", f"{rel} must not import {node.module}")
 
     def test_core_has_no_hardcoded_skill_tool_names(self) -> None:
         engine_src = (PROJECT_ROOT / "core/engine.py").read_text(encoding="utf-8")

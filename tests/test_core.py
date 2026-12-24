@@ -428,6 +428,221 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(session.messages[-2]["content"], "Brand new question")
         self.assertEqual(session.messages[-1]["content"], "Fresh answer after auto-compact.")
 
+    def test_pipe_daemon_multiplexes_single_underlying_pipe(self) -> None:
+        import threading
+
+        from core.pipe_daemon import PipeDaemonServer, _write_daemon_info, ping_daemon, stop_pipe_daemon
+
+        class FakeUnderlyingPipe:
+            def __init__(self) -> None:
+                self.remote_model = "Qwen3.5-35B"
+                self.connected = False
+                self.chat_count = 0
+
+            def is_alive(self) -> bool:
+                return self.connected
+
+            def connect(self, timeout=15.0) -> None:
+                self.connected = True
+
+            def request_status(self) -> str:
+                return "GPU OK"
+
+            def stream_chat(self, payload: dict):
+                self.chat_count += 1
+                yield {"type": "content", "text": f"reply #{self.chat_count}"}
+                yield {"type": "done"}
+
+            def close(self) -> None:
+                self.connected = False
+
+        underlying = FakeUnderlyingPipe()
+        server = PipeDaemonServer(session="mux_test", remote_dir="/tmp", pipe=underlying)
+        _write_daemon_info(
+            "mux_test",
+            {
+                "pid": os.getpid(),
+                "port": server.bound_port,
+                "token": server.token,
+                "session": "mux_test",
+                "remote_dir": "/tmp",
+            },
+        )
+        t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            # Guard against spawning any real background subprocess if loopback connect fails
+            from unittest.mock import patch
+
+            with patch("core.pipe_daemon.subprocess.Popen", side_effect=AssertionError("should reuse existing daemon")):
+                # Two separate clients share the single underlying pipe through the daemon
+                c1 = PersistentColabPipe("mux_test", "/tmp", use_daemon=True)
+                c2 = PersistentColabPipe("mux_test", "/tmp", use_daemon=True)
+                c1.connect()
+                c2.connect()
+                self.assertEqual(c1.remote_model, "Qwen3.5-35B")
+                self.assertEqual(c2.remote_model, "Qwen3.5-35B")
+                self.assertEqual(c1.request_status(), "GPU OK")
+
+                ev1 = list(c1.stream_chat({"cmd": "chat", "messages": []}))
+                ev2 = list(c2.stream_chat({"cmd": "chat", "messages": []}))
+                self.assertEqual(ev1[0]["text"], "reply #1")
+                self.assertEqual(ev2[0]["text"], "reply #2")
+                self.assertEqual(underlying.chat_count, 2)
+
+                # Closing client c1 must NOT close the shared underlying pipe
+                c1.close()
+                self.assertTrue(underlying.connected)
+
+                # Wrong auth token is rejected
+                bad = ping_daemon({"port": server.bound_port, "token": "wrong"}, timeout=1.5)
+                self.assertIsNotNone(bad)
+                assert bad is not None
+                self.assertEqual(bad.get("type"), "error")
+
+                # Graceful shutdown stops the daemon
+                self.assertTrue(stop_pipe_daemon("mux_test"))
+        finally:
+            server.shutdown()
+            server.close_all()
+            t.join(timeout=2.0)
+
+    def test_session_persistence_continue_and_resume(self) -> None:
+        from core.events import SessionResumedEvent
+        from core.session import list_saved_sessions
+
+        s1 = ChatSession(session="t", remote_dir="/tmp")
+        s1.messages.append({"role": "user", "content": "First topic question", "images": ["b64data"]})
+        s1.messages.append({"role": "assistant", "content": "First topic answer"})
+        saved_path = s1.save_state()
+        self.assertIsNotNone(saved_path)
+
+        # Fresh session starts clean (0 turns), then resumes latest via resume_session()
+        s2 = ChatSession(session="t", remote_dir="/tmp")
+        self.assertEqual(s2.user_turns(), 0)
+        meta = s2.resume_session()
+        self.assertIsNotNone(meta)
+        assert meta is not None
+        self.assertEqual(meta["turns"], 1)
+        self.assertEqual(s2.messages[1]["content"], "First topic question")
+        self.assertNotIn("images", s2.messages[1])
+        self.assertEqual(s2.messages[2]["content"], "First topic answer")
+
+        # /clear resets messages and allocates a new session_id without deleting saved archive
+        old_id = s2.session_id
+        s2.clear()
+        self.assertEqual(s2.user_turns(), 0)
+        self.assertNotEqual(s2.session_id, old_id)
+        self.assertEqual(len(list_saved_sessions()), 1)
+
+        # /resume command restores the saved session and emits SessionResumedEvent
+        ui = HeadlessUIAdapter()
+        handled, _ = commands.dispatch(s2, ui, "/resume")
+        self.assertTrue(handled)
+        self.assertEqual(s2.user_turns(), 1)
+        self.assertTrue(any(isinstance(e, SessionResumedEvent) for e in ui.events))
+
+    def test_scheduler_once_and_daily_tasks_and_daemon_service_control(self) -> None:
+        import datetime
+
+        from core.scheduler import SchedulerService, add_schedule, list_schedules, remove_schedule
+
+        sent: list[tuple[str, str, str]] = []
+
+        def fake_sender(platform: str, text: str, target: str) -> dict:
+            sent.append((platform, text, target))
+            return {"status": "sent"}
+
+        t1 = add_schedule(
+            kind="once",
+            when="2026-12-24 14:00",
+            message="对接银行",
+            action="notify",
+            platform="feishu",
+        )
+        t2 = add_schedule(
+            kind="daily",
+            when="09:00",
+            message="早安提醒",
+            action="notify",
+            platform="feishu",
+        )
+        self.assertEqual(len(list_schedules()), 2)
+
+        svc = SchedulerService(sender=fake_sender)
+        # Before due time -> nothing fires
+        self.assertEqual(svc.tick_once(datetime.datetime(2026, 12, 24, 8, 59)), 0)
+        # At 09:00 -> daily task fires once, not twice
+        self.assertEqual(svc.tick_once(datetime.datetime(2026, 12, 24, 9, 1)), 1)
+        self.assertEqual(svc.tick_once(datetime.datetime(2026, 12, 24, 9, 2)), 0)
+        # At 14:00 -> one-shot fires once and disables itself
+        self.assertEqual(svc.tick_once(datetime.datetime(2026, 12, 24, 14, 0)), 1)
+        self.assertEqual(svc.tick_once(datetime.datetime(2026, 12, 24, 14, 5)), 0)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("对接银行", sent[1][1])
+
+        # Verify task removal
+        self.assertIsNotNone(remove_schedule(t1["id"]))
+        self.assertEqual([it["id"] for it in list_schedules()], [t2["id"]])
+
+    def test_locked_pipe_proxy_and_service_restart_after_stop(self) -> None:
+        import collections
+        import threading
+
+        from core.pipe_daemon import _LockedPipeProxy, _ManagedConnectorService
+
+        closed = [False]
+
+        class DummyPipe:
+            remote_model = "qwen3:8b"
+            remote_gpu = "Tesla T4"
+
+            def is_alive(self) -> bool:
+                return not closed[0]
+
+            def connect(self, timeout=15.0) -> None:
+                pass
+
+            def request_status(self) -> str:
+                return "ok"
+
+            def stream_chat(self, payload: dict):
+                yield {"type": "content", "text": "hi"}
+                yield {"type": "done"}
+
+            def close(self) -> None:
+                closed[0] = True
+
+        lock = threading.Lock()
+        proxy = _LockedPipeProxy(DummyPipe(), lock)
+        self.assertEqual(proxy.request_status(), "ok")
+        self.assertEqual(list(proxy.stream_chat({}))[0]["text"], "hi")
+        proxy.close()
+        # Closing the service proxy must NEVER close the underlying shared SSH pipe
+        self.assertFalse(closed[0])
+
+        # Verify _ManagedConnectorService can cleanly restart right after stop()
+        stopped_flags: list[threading.Event] = []
+
+        class StubConnector:
+            def __init__(self) -> None:
+                self.ev = threading.Event()
+                stopped_flags.append(self.ev)
+
+            def run_forever(self) -> None:
+                self.ev.wait(timeout=5.0)
+
+            def stop(self) -> None:
+                self.ev.set()
+
+        svc = _ManagedConnectorService("connector:stub", lambda opts: StubConnector(), log_buf=collections.deque(maxlen=20))
+        self.assertEqual(svc.start({})["status"], "started")
+        self.assertTrue(svc.is_running())
+        self.assertEqual(svc.stop()["status"], "stopped")
+        self.assertFalse(svc.is_running())
+        self.assertEqual(svc.start({})["status"], "started")
+        self.assertEqual(svc.stop()["status"], "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -320,6 +320,35 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(rem["status"], "removed")
         self.assertEqual(todo_tools.todo_list(status="all")["open_count"], 0)
 
+    def test_scheduler_skill_discovery_and_crud(self) -> None:
+        from unittest.mock import patch
+
+        from core.skills import SkillRegistry
+        from skills.scheduler.scripts import scheduler_tools
+
+        reg = SkillRegistry()
+        sk = next((s for s in reg.skills if s.name == "scheduler"), None)
+        self.assertIsNotNone(sk)
+        assert sk is not None
+        self.assertEqual(sk.title, "定时提醒与任务调度")
+        self.assertEqual(
+            json.loads(reg.execute("load_skill", {"skill_name": "scheduler"}))["status"],
+            "activated",
+        )
+
+        with patch.object(scheduler_tools, "daemon_rpc", return_value={"status": "started"}):
+            added = scheduler_tools.schedule_add(
+                kind="once",
+                when="2026-12-25 10:00",
+                message="开会提醒",
+            )
+            self.assertEqual(added["status"], "added")
+            self.assertTrue(added["scheduler_running"])
+            listed = scheduler_tools.schedule_list()
+            self.assertEqual(listed["active_count"], 1)
+            removed = scheduler_tools.schedule_remove(added["task"]["id"])
+            self.assertEqual(removed["status"], "removed")
+
 
 if __name__ == "__main__":
     unittest.main()

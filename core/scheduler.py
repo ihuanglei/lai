@@ -1,0 +1,322 @@
+"""Global lightweight task scheduler (`~/.lai/schedules.json`, stdlib-only).
+
+Supports one-shot (`once`) and recurring (`daily`, `weekdays`) tasks with two actions:
+- `notify`: send a reminder message directly via a configured chat connector (zero LLM cost).
+- `agent`: run an AgentEngine prompt using the shared Colab pipe and deliver the result.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import threading
+import traceback
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from core.workspace import get_global_dir
+
+VALID_KINDS = ("once", "daily", "weekdays")
+VALID_ACTIONS = ("notify", "agent")
+DEFAULT_POLL_INTERVAL_SEC = 20.0
+
+
+def get_schedules_file() -> Path:
+    d = get_global_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "schedules.json"
+
+
+def _load_raw() -> list[dict[str, Any]]:
+    path = get_schedules_file()
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def _save_raw(items: list[dict[str, Any]]) -> Path:
+    path = get_schedules_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def _normalize_run_at(kind: str, when: str) -> str:
+    clean = (when or "").strip()
+    if kind == "once":
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y/%m/%d %H:%M"):
+            try:
+                dt = datetime.datetime.strptime(clean, fmt)
+                return dt.strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                continue
+        raise ValueError(f"Invalid one-shot datetime `{when}`. Use `YYYY-MM-DD HH:MM`.")
+
+    # daily / weekdays -> HH:MM
+    for fmt in ("%H:%M", "%H:%M:%S"):
+        try:
+            tm = datetime.datetime.strptime(clean, fmt)
+            return tm.strftime("%H:%M")
+        except ValueError:
+            continue
+    raise ValueError(f"Invalid recurring time `{when}`. Use `HH:MM` (24-hour format).")
+
+
+def list_schedules(*, include_disabled: bool = True) -> list[dict[str, Any]]:
+    """Return all saved scheduled tasks."""
+    items = _load_raw()
+    if include_disabled:
+        return items
+    return [it for it in items if it.get("enabled", True)]
+
+
+def add_schedule(
+    *,
+    kind: str,
+    when: str,
+    message: str,
+    action: str = "notify",
+    platform: str = "feishu",
+    target: str = "",
+    label: str = "",
+) -> dict[str, Any]:
+    """Create and persist a new scheduled task in `~/.lai/schedules.json`."""
+    k = (kind or "once").strip().lower()
+    if k not in VALID_KINDS:
+        raise ValueError(f"Invalid schedule kind `{kind}`. Choose from: {', '.join(VALID_KINDS)}.")
+    act = (action or "notify").strip().lower()
+    if act not in VALID_ACTIONS:
+        raise ValueError(f"Invalid action `{action}`. Choose from: {', '.join(VALID_ACTIONS)}.")
+    msg = (message or "").strip()
+    if not msg:
+        raise ValueError("Schedule message/prompt cannot be empty.")
+
+    norm_when = _normalize_run_at(k, when)
+    items = _load_raw()
+    next_id = max((int(it.get("id", 0)) for it in items), default=0) + 1
+    now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+    entry: dict[str, Any] = {
+        "id": next_id,
+        "kind": k,
+        "when": norm_when,
+        "action": act,
+        "message": msg,
+        "label": (label or msg[:40]).strip(),
+        "platform": (platform or "feishu").strip().lower(),
+        "target": (target or "").strip(),
+        "enabled": True,
+        "created_at": now_iso,
+        "last_run": "",
+        "last_error": "",
+    }
+    items.append(entry)
+    _save_raw(items)
+    return entry
+
+
+def remove_schedule(task_id: int) -> dict[str, Any] | None:
+    """Delete a scheduled task by ID."""
+    tid = int(task_id)
+    items = _load_raw()
+    removed = next((it for it in items if int(it.get("id", 0)) == tid), None)
+    if removed is None:
+        return None
+    _save_raw([it for it in items if int(it.get("id", 0)) != tid])
+    return removed
+
+
+def is_task_due(task: dict[str, Any], now: datetime.datetime) -> bool:
+    """Return True if `task` should fire at local datetime `now` and has not run for this slot."""
+    if not task.get("enabled", True):
+        return False
+    kind = str(task.get("kind", "once"))
+    when = str(task.get("when", "")).strip()
+    last_run = str(task.get("last_run", "")).strip()
+
+    if kind == "once":
+        try:
+            due_dt = datetime.datetime.strptime(when, "%Y-%m-%d %H:%M")
+        except ValueError:
+            return False
+        if last_run:
+            return False
+        return now.replace(tzinfo=None) >= due_dt
+
+    if kind in ("daily", "weekdays"):
+        if kind == "weekdays" and now.weekday() >= 5:
+            return False
+        today_slot = f"{now.strftime('%Y-%m-%d')} {when}"
+        if last_run == today_slot:
+            return False
+        try:
+            due_dt = datetime.datetime.strptime(today_slot, "%Y-%m-%d %H:%M")
+        except ValueError:
+            return False
+        # Fire within a 15-minute grace window after the scheduled minute
+        delta = (now.replace(tzinfo=None) - due_dt).total_seconds()
+        return 0 <= delta <= 900
+
+    return False
+
+
+class SchedulerService:
+    """In-process isolated scheduler managed by the unified `lai-daemon`."""
+
+    def __init__(
+        self,
+        *,
+        session_name: str = "lai",
+        remote_dir: str = "/content/lai",
+        pipe_provider: Callable[[], Any] | None = None,
+        sender: Callable[[str, str, str], dict[str, Any]] | None = None,
+        poll_interval: float = DEFAULT_POLL_INTERVAL_SEC,
+        log_fn: Callable[[str], None] | None = None,
+    ) -> None:
+        self.session_name = session_name
+        self.remote_dir = remote_dir
+        self._pipe_provider = pipe_provider
+        self._sender = sender
+        self.poll_interval = max(1.0, float(poll_interval))
+        self._log = log_fn or (lambda msg: print(f"[scheduler] {msg}", flush=True))
+
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.last_error: str = ""
+        self.runs_completed: int = 0
+
+    def is_running(self) -> bool:
+        t = self._thread
+        return t is not None and t.is_alive()
+
+    def status(self) -> dict[str, Any]:
+        tasks = list_schedules(include_disabled=False)
+        return {
+            "name": "scheduler",
+            "running": self.is_running(),
+            "active_tasks": len(tasks),
+            "runs_completed": self.runs_completed,
+            "last_error": self.last_error,
+        }
+
+    def start(self) -> bool:
+        with self._lock:
+            if self.is_running():
+                return False
+            self._stop_event.clear()
+            self.last_error = ""
+            self._thread = threading.Thread(
+                target=self._loop,
+                daemon=True,
+                name="lai-scheduler",
+            )
+            self._thread.start()
+            self._log("Started scheduler service.")
+            return True
+
+    def stop(self) -> bool:
+        with self._lock:
+            if not self.is_running():
+                return False
+            self._stop_event.set()
+            t = self._thread
+        if t is not None:
+            t.join(timeout=3.0)
+        self._log("Stopped scheduler service.")
+        return True
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.tick_once()
+            except Exception as exc:
+                self.last_error = str(exc)
+                from core.session import append_error_log
+
+                append_error_log("scheduler.tick", str(exc), traceback.format_exc())
+            self._stop_event.wait(self.poll_interval)
+
+    def _execute_task(self, task: dict[str, Any]) -> None:
+        action = str(task.get("action", "notify"))
+        message = str(task.get("message", "")).strip()
+        platform = str(task.get("platform", "feishu")).strip()
+        target = str(task.get("target", "")).strip()
+
+        if action == "agent":
+            from core.engine import AgentEngine
+            from core.protocols import HeadlessUIAdapter
+            from core.session import ChatSession
+
+            sess = ChatSession(
+                session=self.session_name,
+                remote_dir=self.remote_dir,
+                think=False,
+                persist=False,
+            )
+            if self._pipe_provider is not None:
+                sess.remote_pipe = self._pipe_provider()
+            ui = HeadlessUIAdapter(auto_approve=False)
+            engine = AgentEngine(sess, ui)
+            answer = engine.run_turn(message)
+            outbound = answer.strip() or f"⏰ 定时任务执行完成：{task.get('label') or message}"
+        else:
+            outbound = f"⏰ **定时提醒**\n\n{message}"
+
+        if self._sender is None:
+            raise RuntimeError("No chat connector sender registered in daemon.")
+        self._sender(platform, outbound, target)
+
+    def tick_once(self, now: datetime.datetime | None = None) -> int:
+        """Check and run all due tasks once. Returns number of tasks triggered."""
+        cur_now = now or datetime.datetime.now()
+        items = _load_raw()
+        if not items:
+            return 0
+
+        fired = 0
+        changed = False
+        for task in items:
+            if not is_task_due(task, cur_now):
+                continue
+            slot = (
+                task["when"]
+                if task.get("kind") == "once"
+                else f"{cur_now.strftime('%Y-%m-%d')} {task['when']}"
+            )
+            try:
+                self._log(f"Running task #{task.get('id')} ({task.get('action')}): {task.get('label')}")
+                self._execute_task(task)
+                task["last_run"] = slot
+                task["last_error"] = ""
+                if task.get("kind") == "once":
+                    task["enabled"] = False
+                self.runs_completed += 1
+                fired += 1
+                changed = True
+            except Exception as exc:
+                err_str = str(exc) or exc.__class__.__name__
+                task["last_error"] = err_str
+                task["last_run"] = slot
+                if task.get("kind") == "once":
+                    task["enabled"] = False
+                self.last_error = err_str
+                changed = True
+                from core.session import append_error_log
+
+                append_error_log(f"scheduler.task#{task.get('id')}", err_str, traceback.format_exc())
+                self._log(f"Task #{task.get('id')} failed: {err_str}")
+
+        if changed:
+            _save_raw(items)
+        return fired

@@ -27,6 +27,23 @@ except ImportError:
     import config
 
 
+def _detect_ollama_loaded_model(base_url: str = config.BASE_URL) -> str:
+    """Query local 127.0.0.1 Ollama for the currently loaded or installed model."""
+    for endpoint in ("/api/ps", "/api/tags"):
+        try:
+            req = urllib.request.Request(f"{base_url.rstrip('/')}{endpoint}", method="GET")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            models = data.get("models") or []
+            if models and isinstance(models[0], dict):
+                name = str(models[0].get("name") or models[0].get("model") or "").strip()
+                if name:
+                    return name
+        except Exception:
+            continue
+    return ""
+
+
 def resolve_model(explicit_model: str = "") -> str:
     if explicit_model:
         return explicit_model
@@ -37,6 +54,9 @@ def resolve_model(explicit_model: str = "") -> str:
         active = config.ACTIVE_MODEL_FILE.read_text(encoding="utf-8").strip()
         if active:
             return active
+    detected = _detect_ollama_loaded_model()
+    if detected:
+        return detected
     return config.OLLAMA_MODEL
 
 
@@ -172,9 +192,26 @@ def _emit_ndjson(obj: dict) -> None:
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
 
+def _detect_gpu_name() -> str:
+    """Return a short GPU label (e.g. 'Tesla T4', 'L4', 'A100') from nvidia-smi."""
+    try:
+        nv = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        first = next((ln.strip() for ln in (nv.stdout or "").splitlines() if ln.strip()), "")
+        if first.startswith("NVIDIA "):
+            first = first[len("NVIDIA ") :].strip()
+        return first
+    except Exception:
+        return ""
+
+
 def run_stdio_server(base_url: str, default_model: str = "") -> None:
     """Persistent stdio server: read JSON requests line-by-line from stdin and emit NDJSON events to stdout."""
-    _emit_ndjson({"type": "ready", "model": resolve_model(default_model)})
+    _emit_ndjson({"type": "ready", "model": resolve_model(default_model), "gpu": _detect_gpu_name()})
 
     for raw_line in sys.stdin:
         line = raw_line.strip()

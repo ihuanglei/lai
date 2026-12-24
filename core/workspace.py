@@ -45,6 +45,20 @@ def get_workspace_dir() -> Path:
     return get_allowed_roots()[0]
 
 
+def get_global_dir() -> Path:
+    """Return the user-level global `~/.lai/` directory for personal assets (TODOs, schedules).
+
+    Respects `LAI_GLOBAL_DIR` override; when `LAI_FILES_ROOT` is explicitly set (e.g. in
+    isolated tests), scopes under `get_workspace_dir()` so tests never touch the real home dir.
+    """
+    override = os.getenv("LAI_GLOBAL_DIR", "").strip()
+    if override:
+        return ensure_workspace_root(Path(override).expanduser())
+    if os.getenv("LAI_FILES_ROOT", "").strip():
+        return get_workspace_dir()
+    return ensure_workspace_root(Path.home())
+
+
 def open_local_file(path: Path) -> None:
     """Open a local file using the OS default application."""
     if sys.platform == "darwin":

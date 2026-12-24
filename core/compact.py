@@ -296,6 +296,10 @@ def compact_session(
     new_messages.extend(recent_msgs)
 
     session.messages = new_messages
+    try:
+        session.save_state()
+    except Exception:
+        pass
     after_chars = session.total_chars()
     return CompactResult(
         compacted=True,

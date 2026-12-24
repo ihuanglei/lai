@@ -24,11 +24,14 @@ from core.events import (
     InfoEvent,
     LanguageChangedEvent,
     PanelEvent,
+    SessionResumedEvent,
     ThinkingEvent,
     WarningEvent,
 )
 from core.i18n import get_lang, set_lang, t
+from core.pipe_daemon import daemon_rpc, ping_daemon, read_daemon_info, stop_pipe_daemon
 from core.protocols import UIAdapter
+from core.scheduler import list_schedules, remove_schedule
 from core.session import (
     ChatSession,
     append_local_memory,
@@ -37,12 +40,14 @@ from core.session import (
     get_lai_file,
     get_logs_dir,
     get_memory_file,
+    list_saved_sessions,
     load_memory_text,
 )
 from core.updater import apply_update, check_for_updates, get_repo_info
 from core.workspace import copy_to_downloads, get_workspace_dir, open_local_file, reveal_local_file
 
 CommandHandler = Callable[[ChatSession, UIAdapter, str], str | None]
+CommandCompleter = Callable[[list[str], str], list[tuple[str, str]]]
 
 
 @dataclass
@@ -52,6 +57,7 @@ class CommandSpec:
     handler: CommandHandler
     takes_arg: bool = False
     aliases: tuple[str, ...] = ()
+    completer: CommandCompleter | None = None
 
     @property
     def desc(self) -> str:
@@ -74,6 +80,7 @@ class CommandRegistry:
         *,
         takes_arg: bool = False,
         aliases: tuple[str, ...] = (),
+        completer: CommandCompleter | None = None,
     ) -> Callable[[CommandHandler], CommandHandler]:
         def decorator(fn: CommandHandler) -> CommandHandler:
             spec = CommandSpec(
@@ -82,6 +89,7 @@ class CommandRegistry:
                 handler=fn,
                 takes_arg=takes_arg,
                 aliases=aliases,
+                completer=completer,
             )
             self._specs.append(spec)
             self._lookup[name] = spec
@@ -97,6 +105,45 @@ class CommandRegistry:
             for sc in registry.skill_commands():
                 items.append((sc.completion_text, sc.description))
         return items
+
+    def complete(self, raw_input: str, registry: Any | None = None) -> list[tuple[str, str]]:
+        """Return `(full_text, description)` completions for 1st, 2nd, or 3rd-level slash commands."""
+        stripped = raw_input.lstrip()
+        if not stripped.startswith("/") or "\n" in stripped:
+            return []
+
+        if " " not in stripped:
+            return [
+                (cmd, desc)
+                for cmd, desc in self.completion_items(registry)
+                if cmd.startswith(stripped)
+            ]
+
+        cmd_name, rest = stripped.split(" ", 1)
+        spec = self._lookup.get(cmd_name.lower())
+        if spec is None or spec.completer is None:
+            return []
+
+        trailing_space = rest.endswith(" ")
+        parts = rest.split()
+        if trailing_space:
+            completed_tokens = parts
+            prefix = ""
+        elif parts:
+            completed_tokens = parts[:-1]
+            prefix = parts[-1]
+        else:
+            completed_tokens = []
+            prefix = ""
+
+        candidates = spec.completer(completed_tokens, prefix)
+        base = " ".join([spec.name, *completed_tokens])
+        out: list[tuple[str, str]] = []
+        prefix_lower = prefix.lower()
+        for token, desc in candidates:
+            if token.lower().startswith(prefix_lower):
+                out.append((f"{base} {token}", desc))
+        return out
 
     def help_lines(self, registry: Any | None = None) -> list[str]:
         lines = [f"{s.name:<10} {s.desc}" for s in self._specs]
@@ -131,7 +178,22 @@ class CommandRegistry:
 commands = CommandRegistry()
 
 
-@commands.register("/attach", "cmd.desc.attach", takes_arg=True, aliases=("/img", "/file"))
+def _static_subcommands(options: list[tuple[str, str]]) -> CommandCompleter:
+    def _complete(tokens: list[str], prefix: str) -> list[tuple[str, str]]:
+        if tokens:
+            return []
+        return options
+
+    return _complete
+
+
+@commands.register(
+    "/attach",
+    "cmd.desc.attach",
+    takes_arg=True,
+    aliases=("/img", "/file"),
+    completer=_static_subcommands([("clear", "Clear pending attachments")]),
+)
 def cmd_attach(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     sub = arg.strip().lower()
     if not sub or sub in ("list", "ls"):
@@ -177,7 +239,17 @@ def cmd_paste(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         ui.on_event(ErrorEvent(t("attach.clipboard_failed", err=status)))
 
 
-@commands.register("/open", "cmd.desc.open")
+@commands.register(
+    "/open",
+    "cmd.desc.open",
+    completer=_static_subcommands(
+        [
+            ("dl", "Save latest export to ~/Downloads"),
+            ("finder", "Reveal latest export in file manager"),
+            ("list", "List recent exported files"),
+        ]
+    ),
+)
 def cmd_open(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     sub = arg.strip().lower()
     if sub in ("list", "ls"):
@@ -217,7 +289,12 @@ def cmd_open(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(InfoEvent(t("cmd.open.opened", name=target.name)))
 
 
-@commands.register("/log", "cmd.desc.log", aliases=("/logs",))
+@commands.register(
+    "/log",
+    "cmd.desc.log",
+    aliases=("/logs",),
+    completer=_static_subcommands([("list", "List all daily chat logs")]),
+)
 def cmd_log(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     logs_dir = get_logs_dir()
     sub = arg.strip()
@@ -275,7 +352,7 @@ def cmd_profile(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(PanelEvent(title=t("cmd.profile.panel_title"), body=body))
 
 
-@commands.register("/memory", "cmd.desc.memory")
+@commands.register("/memory", "cmd.desc.memory", completer=_static_subcommands([("add ", "Append a new long-term memory entry")]))
 def cmd_memory(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     if arg.startswith("add "):
         note = arg[4:].strip()
@@ -328,31 +405,50 @@ def cmd_skills(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     )
 
 
-@commands.register("/start", "cmd.desc.start")
-def cmd_start(session: ChatSession, ui: UIAdapter, arg: str) -> None:
-    gpu = (arg.strip() or "L4").upper()
-    if not re.fullmatch(r"[A-Z0-9_-]{1,16}", gpu):
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
+_OLLAMA_PROGRESS_RE = re.compile(r"^pulling\s+(?:manifest|[0-9a-f]+:\s*\d+%)\b", re.IGNORECASE)
+
+
+def _clean_script_line(raw: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", raw).strip()
+
+
+def _run_colab_launcher(session: ChatSession, ui: UIAdapter, action: str, arg: str) -> None:
+    raw_gpu = arg.strip().upper()
+    if action == "sync" and not raw_gpu:
+        gpu = ""
+        gpu_label = "auto"
+    else:
+        gpu = raw_gpu or "L4"
+        gpu_label = gpu
+    if gpu and not re.fullmatch(r"[A-Z0-9_-]{1,16}", gpu):
         ui.on_event(WarningEvent(t("cmd.start.invalid_gpu", gpu=arg.strip())))
         return
 
     root = Path(__file__).resolve().parent.parent
     if os.name == "nt":
         launcher = root / "lai.ps1"
-        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher), "start", gpu]
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher), action]
     else:
         launcher = root / "lai.sh"
-        cmd = ["bash", str(launcher), "start", gpu]
+        cmd = ["bash", str(launcher), action]
+    if gpu:
+        cmd.append(gpu)
 
     if not launcher.is_file():
         ui.on_event(ErrorEvent(t("cmd.start.missing_script", path=str(launcher))))
         return
 
     session.get_pipe().close()
+    stop_pipe_daemon(session.session)
     tail: collections.deque[str] = collections.deque(maxlen=25)
+    last_progress = ""
 
-    def _run_start() -> int:
+    def _run_script() -> int:
+        nonlocal last_progress
         env = dict(os.environ)
         env["LAI_SESSION"] = session.session
+        env["LAI_SKIP_PIPE_DAEMON"] = "1"
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -365,8 +461,11 @@ def cmd_start(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         )
         assert proc.stdout is not None
         for raw_line in proc.stdout:
-            line = raw_line.rstrip("\r\n").strip()
+            line = _clean_script_line(raw_line)
             if not line:
+                continue
+            if _OLLAMA_PROGRESS_RE.match(line):
+                last_progress = line
                 continue
             tail.append(line)
             if line.startswith("[lai] 1/4"):
@@ -377,17 +476,27 @@ def cmd_start(session: ChatSession, ui: UIAdapter, arg: str) -> None:
                 ui.on_event(InfoEvent(t("cmd.start.step3")))
             elif line.startswith("[lai] 4/4"):
                 ui.on_event(InfoEvent(t("cmd.start.step4")))
+            elif line.startswith("[lai] ") or line.startswith("[init_model] "):
+                ui.on_event(InfoEvent(line))
         return proc.wait()
 
+    is_sync = action == "sync"
+    running_msg = t("cmd.sync.running", gpu=gpu_label) if is_sync else t("cmd.start.running", gpu=gpu_label)
+
     try:
-        rc = ui.run_with_progress(t("cmd.start.running", gpu=gpu), _run_start)
+        rc = ui.run_with_progress(running_msg, _run_script)
     except Exception as exc:
-        ui.on_event(ErrorEvent(t("cmd.start.failed", err=str(exc))))
+        err_text = t("cmd.sync.failed", err=str(exc)) if is_sync else t("cmd.start.failed", err=str(exc))
+        ui.on_event(ErrorEvent(err_text))
         return
 
     if rc != 0:
-        err_msg = "\n".join(tail) or f"exit code {rc}"
-        ui.on_event(ErrorEvent(t("cmd.start.failed", err=err_msg)))
+        err_lines = list(tail)
+        if last_progress:
+            err_lines.append(last_progress)
+        err_msg = "\n".join(err_lines) or f"exit code {rc}"
+        err_text = t("cmd.sync.failed", err=err_msg) if is_sync else t("cmd.start.failed", err=err_msg)
+        ui.on_event(ErrorEvent(err_text))
         return
 
     try:
@@ -395,7 +504,85 @@ def cmd_start(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     except Exception as exc:
         ui.on_event(ErrorEvent(str(exc)))
         return
-    ui.on_event(InfoEvent(t("cmd.start.done", session=session.session, gpu=gpu)))
+    done_text = (
+        t("cmd.sync.done", session=session.session, gpu=gpu_label)
+        if is_sync
+        else t("cmd.start.done", session=session.session, gpu=gpu_label)
+    )
+    ui.on_event(InfoEvent(done_text))
+
+
+def _colab_session_listed(session_name: str) -> bool | None:
+    """Query `colab sessions` to check if `session_name` exists without SSH handshake.
+
+    Returns True (exists), False (definitely absent), or None (command failed/unavailable).
+    """
+    try:
+        res = subprocess.run(
+            ["colab", "sessions"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    out = res.stdout or ""
+    pattern = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(session_name)}(?![A-Za-z0-9_-])")
+    return bool(pattern.search(out))
+
+
+def _probe_existing_colab_session(session: ChatSession) -> str:
+    """Check whether the Colab session already exists: 'ready' | 'exists_unready' | 'timeout' | 'absent'."""
+    listed = _colab_session_listed(session.session)
+    if listed is False:
+        return "absent"
+    try:
+        session.get_pipe().connect(timeout=12.0)
+        return "ready"
+    except Exception:
+        pass
+    if listed is True:
+        return "exists_unready"
+    try:
+        res = subprocess.run(
+            ["colab", "ssh", "-s", session.session, "--", "true"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
+        if res.returncode == 0:
+            return "exists_unready"
+        return "absent"
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except Exception:
+        return "absent"
+
+
+@commands.register("/start", "cmd.desc.start", completer=_static_subcommands([("L4", "L4 24GB (Qwen3.5-35B)"), ("T4", "T4 16GB (Qwen3-8B)")]))
+def cmd_start(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+    state = ui.run_with_progress(
+        t("cmd.start.checking", session=session.session),
+        lambda: _probe_existing_colab_session(session),
+    )
+    if state == "ready":
+        ui.on_event(InfoEvent(t("cmd.start.already_running", session=session.session)))
+        cmd_status(session, ui, "")
+        return
+    if state == "exists_unready":
+        ui.on_event(WarningEvent(t("cmd.start.exists_unready", session=session.session)))
+        return
+    if state == "timeout":
+        ui.on_event(WarningEvent(t("cmd.start.probe_timeout", session=session.session)))
+        return
+    _run_colab_launcher(session, ui, "start", arg)
+
+
+@commands.register("/sync", "cmd.desc.sync", completer=_static_subcommands([("L4", "L4 24GB (Qwen3.5-35B)"), ("T4", "T4 16GB (Qwen3-8B)")]))
+def cmd_sync(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+    _run_colab_launcher(session, ui, "sync", arg)
 
 
 @commands.register("/stop", "cmd.desc.stop")
@@ -411,6 +598,7 @@ def cmd_stop(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         return
 
     session.get_pipe().close()
+    stop_pipe_daemon(session.session)
 
     def _run_stop() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -435,12 +623,117 @@ def cmd_stop(session: ChatSession, ui: UIAdapter, arg: str) -> None:
 
 @commands.register("/status", "cmd.desc.status")
 def cmd_status(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+    pipe_line = t("cmd.status.pipe_stopped")
     try:
         out = session.get_pipe().request_status(progress_runner=ui.run_with_progress)
     except Exception as exc:
+        out = ""
         ui.on_event(ErrorEvent(str(exc)))
+
+    info = read_daemon_info(session.session)
+    pong = ping_daemon(info, connect_remote=False, timeout=1.5) if info else None
+    header_lines: list[str] = []
+    if info and pong and pong.get("type") == "pong":
+        ssh_state = t("cmd.status.ssh_on") if pong.get("alive") else t("cmd.status.ssh_off")
+        header_lines.append(
+            t(
+                "cmd.status.pipe_running",
+                pid=info["pid"],
+                port=info["port"],
+                ssh=ssh_state,
+            )
+        )
+        svc_resp = daemon_rpc(session.session, {"cmd": "svc_list"}, auto_start=False, timeout=1.5)
+        if svc_resp and svc_resp.get("type") == "services":
+            svc_parts: list[str] = []
+            for svc in svc_resp.get("services") or []:
+                sname = str(svc.get("name", ""))
+                if sname == "pipe":
+                    continue
+                mark = "●" if svc.get("running") else "○"
+                svc_parts.append(f"{mark} {sname}")
+            if svc_parts:
+                header_lines.append(t("cmd.status.services_line", services="  ".join(svc_parts)))
+    else:
+        header_lines.append(pipe_line)
+
+    header = "\n".join(header_lines)
+    body = f"{header}\n\n{out}".strip() if out else header
+    ui.on_event(PanelEvent(title=t("cmd.status.panel_title"), body=body))
+
+
+@commands.register(
+    "/schedule",
+    "cmd.desc.schedule",
+    completer=_static_subcommands(
+        [
+            ("start", "Start scheduler service in lai-daemon"),
+            ("stop", "Stop scheduler service in lai-daemon"),
+            ("remove ", "Remove a scheduled task by ID"),
+        ]
+    ),
+)
+def cmd_schedule(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+    tokens = arg.strip().split()
+    action = tokens[0].lower() if tokens else "list"
+
+    if action == "start":
+        resp = daemon_rpc(
+            session.session,
+            {"cmd": "svc_start", "name": "scheduler"},
+            remote_dir=session.remote_dir,
+            auto_start=True,
+            timeout=5.0,
+        )
+        if resp and resp.get("status") in ("started", "already_running"):
+            ui.on_event(InfoEvent(t("cmd.schedule.started", pid=resp.get("pid"))))
+        else:
+            err = resp.get("error", "daemon unreachable") if resp else "daemon unreachable"
+            ui.on_event(ErrorEvent(t("cmd.schedule.failed", err=err)))
         return
-    ui.on_event(PanelEvent(title=t("cmd.status.panel_title"), body=out))
+
+    if action == "stop":
+        resp = daemon_rpc(
+            session.session,
+            {"cmd": "svc_stop", "name": "scheduler"},
+            auto_start=False,
+            timeout=3.0,
+        )
+        if resp and resp.get("status") == "stopped":
+            ui.on_event(InfoEvent(t("cmd.schedule.stopped")))
+        else:
+            ui.on_event(InfoEvent(t("cmd.schedule.not_running")))
+        return
+
+    if action in ("remove", "del", "rm") and len(tokens) >= 2 and tokens[1].isdigit():
+        removed = remove_schedule(int(tokens[1]))
+        if removed is None:
+            ui.on_event(WarningEvent(t("cmd.schedule.not_found", task_id=tokens[1])))
+        else:
+            ui.on_event(InfoEvent(t("cmd.schedule.removed", task_id=tokens[1], label=removed.get("label", ""))))
+        return
+
+    items = list_schedules(include_disabled=True)
+    svc_resp = daemon_rpc(session.session, {"cmd": "svc_list"}, auto_start=False, timeout=1.5)
+    sched_running = False
+    if svc_resp and svc_resp.get("type") == "services":
+        sched_running = any(
+            s.get("name") == "scheduler" and s.get("running")
+            for s in (svc_resp.get("services") or [])
+        )
+    state_label = t("cmd.schedule.state_on") if sched_running else t("cmd.schedule.state_off")
+
+    lines = [t("cmd.schedule.service_state", state=state_label)]
+    if not items:
+        lines.append(t("cmd.schedule.empty"))
+    else:
+        for it in items:
+            mark = "●" if it.get("enabled", True) else "✓"
+            lines.append(
+                f"{mark} #{it.get('id')} [{it.get('kind')} · {it.get('when')}] "
+                f"({it.get('action')} → {it.get('platform')}) {it.get('label')}"
+            )
+    ui.on_event(PanelEvent(title=t("cmd.schedule.panel_title"), body="\n".join(lines)))
 
 
 @commands.register("/usage", "cmd.desc.usage")
@@ -553,6 +846,53 @@ def cmd_compact(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     )
 
 
+@commands.register("/resume", "cmd.desc.resume", completer=_static_subcommands([("list", "List saved conversations in this directory")]))
+def cmd_resume(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+    clean = arg.strip()
+    saved = list_saved_sessions(limit=10)
+    if not saved:
+        ui.on_event(InfoEvent(t("cmd.resume.empty")))
+        return
+
+    if clean.lower() == "list":
+        lines = [
+            f"{idx}. [{it['updated_at'][:16].replace('T', ' ')}] ({it['turns']}t) {it['title']}"
+            for idx, it in enumerate(saved, 1)
+        ]
+        lines.append("")
+        lines.append(t("cmd.resume.usage"))
+        ui.on_event(PanelEvent(title=t("cmd.resume.panel_title"), body="\n".join(lines)))
+        return
+
+    target_id: str | None = None
+    if clean:
+        if clean.isdigit():
+            idx = int(clean)
+            if 1 <= idx <= len(saved):
+                target_id = saved[idx - 1]["session_id"]
+            else:
+                ui.on_event(WarningEvent(t("cmd.resume.invalid", count=len(saved))))
+                return
+        else:
+            target_id = clean
+
+    meta = session.resume_session(target_id)
+    if meta is None:
+        ui.on_event(WarningEvent(t("cmd.resume.not_found")))
+        return
+
+    ui.on_event(SessionResumedEvent(title=meta["title"], turns=meta["turns"]))
+    ui.on_event(
+        InfoEvent(
+            t(
+                "cmd.resume.done",
+                turns=meta["turns"],
+                title=meta["title"],
+            )
+        )
+    )
+
+
 @commands.register("/clear", "cmd.desc.clear")
 def cmd_clear(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     session.clear()
@@ -567,7 +907,7 @@ def cmd_save(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(InfoEvent(t("cmd.save.done", path=out_path)))
 
 
-@commands.register("/lang", "cmd.desc.lang", takes_arg=True)
+@commands.register("/lang", "cmd.desc.lang", takes_arg=True, completer=_static_subcommands([("zh", "Chinese UI"), ("en", "English UI")]))
 def cmd_lang(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     if not arg:
         ui.on_event(InfoEvent(t("cmd.lang.current", lang=get_lang())))
@@ -598,7 +938,7 @@ def cmd_version(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(PanelEvent(title=t("cmd.version.panel_title"), body="\n".join(lines)))
 
 
-@commands.register("/update", "cmd.desc.update")
+@commands.register("/update", "cmd.desc.update", completer=_static_subcommands([("check", "Check for updates without applying")]))
 def cmd_update(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     check_only = arg.strip().lower() in ("check", "--check")
     res = ui.run_with_progress(t("cmd.update.checking"), check_for_updates)

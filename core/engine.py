@@ -265,6 +265,10 @@ class AgentEngine:
                 )
             except Exception as exc:
                 self.ui.on_event(WarningEvent(t("engine.log_write_failed", exc=exc)))
+            try:
+                self.session.save_state()
+            except Exception:
+                pass
 
         return final_answer
 

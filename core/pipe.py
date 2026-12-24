@@ -6,12 +6,15 @@ import collections
 import json
 import os
 import signal
+import socket
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
 
 from core.i18n import t
+from core.pipe_daemon import ensure_pipe_daemon, is_pid_alive, ping_daemon, read_daemon_info
 
 T = TypeVar("T")
 
@@ -20,20 +23,47 @@ def _passthrough(label: str, fn: Callable[[], T]) -> T:
     return fn()
 
 
-class PersistentColabPipe:
-    """Reuses a single `colab ssh` connection to exchange NDJSON lines with remote `infer.py --stdio`."""
+def _default_use_daemon() -> bool:
+    return os.getenv("LAI_PIPE_DAEMON", "1").strip().lower() not in ("0", "false", "no", "off")
 
-    def __init__(self, session: str, remote_dir: str = "/content/lai") -> None:
+
+class PersistentColabPipe:
+    """Reuses a single `colab ssh` connection (via local shared pipe daemon by default)."""
+
+    def __init__(
+        self,
+        session: str,
+        remote_dir: str = "/content/lai",
+        *,
+        use_daemon: bool | None = None,
+    ) -> None:
         self.session = session
         self.remote_dir = remote_dir
+        self.use_daemon = _default_use_daemon() if use_daemon is None else bool(use_daemon)
         self._proc: subprocess.Popen[str] | None = None
+        self._daemon_info: dict[str, Any] | None = None
+        self._daemon_ssh_alive: bool = False
+        self._daemon_checked_at: float = 0.0
         self._lock = threading.Lock()
         self._connect_lock = threading.Lock()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
         self._closed_intentionally = False
         self.remote_model: str = ""
+        self.remote_gpu: str = ""
 
     def is_alive(self) -> bool:
+        if self.use_daemon and self._proc is None:
+            info = self._daemon_info
+            if not info or not is_pid_alive(int(info.get("pid", 0))):
+                self._daemon_ssh_alive = False
+                return False
+            # Re-verify remote SSH liveness via lightweight local ping every 5s
+            now = time.monotonic()
+            if now - self._daemon_checked_at >= 5.0:
+                pong = ping_daemon(info, connect_remote=False, timeout=0.5)
+                self._daemon_checked_at = now
+                self._daemon_ssh_alive = bool(pong and pong.get("type") == "pong" and pong.get("alive"))
+            return self._daemon_ssh_alive
         proc = self._proc
         return proc is not None and proc.poll() is None
 
@@ -68,6 +98,27 @@ class PersistentColabPipe:
         with self._connect_lock:
             if self.is_alive():
                 return
+            if self.use_daemon:
+                self._closed_intentionally = False
+
+                def _connect_daemon() -> None:
+                    info = ensure_pipe_daemon(
+                        self.session,
+                        self.remote_dir,
+                        connect_remote=True,
+                        timeout=timeout if (timeout is not None and timeout > 0) else 15.0,
+                    )
+                    self._daemon_info = info
+                    self._daemon_ssh_alive = True
+                    self._daemon_checked_at = time.monotonic()
+                    if info.get("model"):
+                        self.remote_model = str(info["model"])
+                    if info.get("gpu"):
+                        self.remote_gpu = str(info["gpu"])
+
+                progress_runner(t("pipe.connecting", session=self.session), _connect_daemon)
+                return
+
             self._cleanup_proc(intentional=False)
             self._closed_intentionally = False
 
@@ -146,6 +197,7 @@ class PersistentColabPipe:
                             continue
                         if ev.get("type") == "ready":
                             self.remote_model = str(ev.get("model", ""))
+                            self.remote_gpu = str(ev.get("gpu", ""))
                             return
                         if ev.get("type") == "error":
                             self._cleanup_proc(intentional=False)
@@ -200,18 +252,84 @@ class PersistentColabPipe:
                     pass
 
     def close(self) -> None:
-        self._cleanup_proc(intentional=True)
+        self._closed_intentionally = True
+        self._daemon_info = None
+        self._daemon_ssh_alive = False
+        if self._proc is not None:
+            self._cleanup_proc(intentional=True)
 
     def _send_json(self, proc: subprocess.Popen[str], payload: dict[str, Any]) -> None:
         assert proc.stdin is not None
         proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
         proc.stdin.flush()
 
+    def _daemon_request_lines(
+        self,
+        cmd: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        progress_runner: Callable[[str, Callable[[], Any]], Any] = _passthrough,
+    ) -> Iterator[dict[str, Any]]:
+        for attempt in range(2):
+            if self._daemon_info is None:
+                self._daemon_info = read_daemon_info(self.session)
+            if self._daemon_info is None or not is_pid_alive(int(self._daemon_info.get("pid", 0))):
+                self.connect(progress_runner)
+            info = self._daemon_info
+            if not info:
+                raise RuntimeError(t("pipe.disconnected"))
+
+            req: dict[str, Any] = {"auth": info["token"], "cmd": cmd}
+            if payload is not None:
+                req["payload"] = payload
+
+            got_any = False
+            try:
+                with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=15.0) as sock:
+                    sock.settimeout(None)
+                    sock.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+                    rfile = sock.makefile("r", encoding="utf-8", errors="replace")
+                    for line in rfile:
+                        if self._closed_intentionally:
+                            return
+                        line = line.strip()
+                        if not line.startswith("{"):
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        got_any = True
+                        yield ev
+                        if ev.get("type") in ("done", "error", "status"):
+                            return
+                    if not got_any:
+                        raise ConnectionError(t("pipe.disconnected"))
+                    return
+            except OSError as exc:
+                if self._closed_intentionally:
+                    return
+                self._daemon_info = None
+                if not got_any and attempt == 0:
+                    continue
+                raise RuntimeError(t("pipe.connection_lost", err=str(exc))) from exc
+
     def request_status(
         self,
         progress_runner: Callable[[str, Callable[[], Any]], Any] = _passthrough,
     ) -> str:
         self.connect(progress_runner)
+
+        if self.use_daemon:
+            def _fetch_daemon() -> str:
+                for ev in self._daemon_request_lines("status", progress_runner=progress_runner):
+                    if ev.get("type") == "status":
+                        return str(ev.get("text", ""))
+                    if ev.get("type") == "error":
+                        raise RuntimeError(str(ev.get("message", t("pipe.status_failed"))))
+                raise RuntimeError(t("pipe.disconnected"))
+
+            return progress_runner(t("pipe.fetching_status"), _fetch_daemon)
 
         def _fetch() -> str:
             proc = self._proc
@@ -240,6 +358,12 @@ class PersistentColabPipe:
         progress_runner: Callable[[str, Callable[[], Any]], Any] = _passthrough,
     ) -> Iterator[dict[str, Any]]:
         """Send a chat turn request and yield NDJSON events; reconnects once automatically if dropped."""
+        if self.use_daemon:
+            yield from self._daemon_request_lines(
+                "chat", payload=payload, progress_runner=progress_runner
+            )
+            return
+
         for attempt in range(2):
             self.connect(progress_runner)
             proc = self._proc

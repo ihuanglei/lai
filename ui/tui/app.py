@@ -25,9 +25,11 @@ from textual.widgets._collapsible import CollapsibleTitle
 from textual.widgets.option_list import Option
 
 import config
+import connectors.commands  # noqa: F401 - register optional /connect command in TUI
 from core import __version__
 from core.attachments import extract_local_paths_from_paste, read_clipboard_text
 from core.commands import commands
+from core.compact import auto_compact_threshold
 from core.engine import AgentEngine
 from core.i18n import set_lang, t
 from core.session import ChatSession, append_daily_log, append_error_log
@@ -235,11 +237,13 @@ class LaiTuiApp(App[None]):
         session: ChatSession,
         preload_files: list[str] | None = None,
         auto_connect: bool = True,
+        continue_session: bool = False,
     ) -> None:
         super().__init__()
         self.session = session
         self._preload_files = preload_files or []
         self._auto_connect = auto_connect
+        self._continue_session = continue_session
         self._conn_state: str = "connecting" if auto_connect else "idle"
         self._unmounted = False
         self.ui_thread_id: int = threading.get_ident()
@@ -273,6 +277,16 @@ class LaiTuiApp(App[None]):
         self.query_one("#chat-scroll", VerticalScroll).can_focus = False
         await self._mount_welcome_hero()
         self.refresh_localized_chrome()
+        if self._continue_session:
+            meta = self.session.resume_session()
+            if meta is not None:
+                await self.replay_session_messages()
+                self.append_status_line(
+                    t("cmd.resume.done", turns=meta["turns"], title=meta["title"]),
+                    "event-info",
+                )
+            else:
+                self.append_status_line(t("cmd.resume.empty"), "event-info")
         for fpath in self._preload_files:
             added, errors = self.session.attach_paths(fpath)
             for err in errors:
@@ -291,7 +305,7 @@ class LaiTuiApp(App[None]):
         def _probe() -> None:
             pipe = self.session.get_pipe()
             try:
-                pipe.connect(timeout=8.0)
+                pipe.connect(timeout=15.0)
                 if self._unmounted:
                     return
                 self._conn_state = "connected"
@@ -345,7 +359,12 @@ class LaiTuiApp(App[None]):
 
     def _welcome_hero_info(self) -> str:
         pipe = self.session.remote_pipe
-        session_tag = f"Colab ({self.session.session})"
+        remote_gpu = (pipe.remote_gpu if pipe is not None else "") if self._conn_state == "connected" else ""
+        session_tag = (
+            f"Colab ({self.session.session} · {remote_gpu})"
+            if remote_gpu
+            else f"Colab ({self.session.session})"
+        )
         if self._conn_state == "connected":
             remote_model = pipe.remote_model if pipe is not None else ""
             model_line = _short_model_name(remote_model) if remote_model else t("hero.model_offline")
@@ -450,10 +469,23 @@ class LaiTuiApp(App[None]):
             self.query_one("#hero-info", Static).update(self._welcome_hero_info())
 
         think_part = t("app.toolbar_on") if self.session.think else t("app.toolbar_off")
+        chars = self.session.total_chars()
+        ctx_budget = max(12000, int(auto_compact_threshold(config.CTX_SIZE) / 0.75))
+        ratio = min(1.0, max(0.0, chars / ctx_budget))
+        pct = int(round(ratio * 100))
+        bar_width = 6
+        filled = min(bar_width, int(round(ratio * bar_width)))
+        gauge = ("▓" * filled) + ("░" * (bar_width - filled))
+        if pct >= 80:
+            gauge_style = "#f7768e"
+        elif pct >= 60:
+            gauge_style = "#e0af68"
+        else:
+            gauge_style = "#7aa2f7"
+
         stats = t(
             "app.toolbar_stats",
             turns=self.session.user_turns(),
-            chars=self.session.total_chars(),
             think=think_part,
         ).lstrip()
 
@@ -467,6 +499,8 @@ class LaiTuiApp(App[None]):
         elif self._conn_state == "offline":
             bar.append(t("app.conn_offline"), style="#f7768e")
             bar.append(" · ")
+        bar.append(f"{gauge} {pct}%", style=gauge_style)
+        bar.append(" · ")
         bar.append(stats)
         self.query_one("#status-bar", Static).update(bar)
 
@@ -615,6 +649,41 @@ class LaiTuiApp(App[None]):
         await self._mount_welcome_hero()
         self.refresh_localized_chrome()
 
+    async def replay_session_messages(self) -> None:
+        """Clear the chat viewport and replay restored messages from `self.session.messages`."""
+        await self.clear_chat_view()
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        skip_next_ack = False
+        for msg in self.session.messages[1:]:
+            role = msg.get("role")
+            content = str(msg.get("content", "")).strip()
+            if role == "user":
+                if content.startswith("[Conversation Summary]"):
+                    summary_body = content[len("[Conversation Summary]") :].strip()
+                    self.append_panel_card(t("compact.panel_title"), summary_body, markdown=True)
+                    skip_next_ack = True
+                elif content:
+                    self.append_user_message(content)
+            elif role == "assistant":
+                if skip_next_ack:
+                    skip_next_ack = False
+                    continue
+                if content:
+                    speaker = self.session.assistant_name or "LAI"
+                    header_txt = Text()
+                    header_txt.append("● ", style="bold green")
+                    header_txt.append(speaker, style="bold white")
+                    container = Vertical(
+                        Static(header_txt, classes="assistant-header"),
+                        Markdown(content, classes="assistant-md")
+                        if not self.session.raw_mode
+                        else Static(content, classes="assistant-raw", markup=False),
+                        classes="assistant-turn",
+                    )
+                    await scroll.mount(container)
+        self.refresh_status_bar()
+        self._scroll_if_near_bottom(force=True)
+
     def append_user_message(self, text: str, attachment_tags: list[str] | None = None) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         if self._turn_count > 0:
@@ -756,18 +825,17 @@ class LaiTuiApp(App[None]):
     def _update_command_suggestions(self, value: str) -> None:
         suggest = self.query_one("#cmd-suggest", OptionList)
         stripped = value.lstrip()
-        if stripped.startswith("/") and " " not in stripped and "\n" not in stripped:
-            matches = [
-                (cmd, desc)
-                for cmd, desc in commands.completion_items(self.session.registry)
-                if cmd.startswith(stripped)
-            ]
+        if stripped.startswith("/") and "\n" not in stripped:
+            matches = commands.complete(stripped, self.session.registry)
             if matches:
                 suggest.clear_options()
                 self._suggest_cmds = [cmd for cmd, _ in matches]
+                col_w = min(28, max(10, max(len(cmd.strip()) for cmd, _ in matches)))
                 for cmd, desc in matches:
                     suggest.add_option(
-                        Option(f"[bold #7aa2f7]{cmd.strip():<10}[/bold #7aa2f7]  [dim]{rich_escape(desc)}[/dim]")
+                        Option(
+                            f"[bold #7aa2f7]{cmd.strip():<{col_w}}[/bold #7aa2f7]  [dim]{rich_escape(desc)}[/dim]"
+                        )
                     )
                 suggest.highlighted = 0
                 suggest.styles.display = "block"
@@ -810,9 +878,14 @@ class LaiTuiApp(App[None]):
                 idx = suggest.highlighted or 0
                 if 0 <= idx < len(self._suggest_cmds):
                     cmd = self._suggest_cmds[idx]
-                    self._suppress_next_suggest = True
-                    inp.set_text(cmd)
-                    suggest.styles.display = "none"
+                    if cmd.endswith(" "):
+                        # Advance straight into the next level of subcommand suggestions
+                        inp.set_text(cmd)
+                        self._update_command_suggestions(cmd)
+                    else:
+                        self._suppress_next_suggest = True
+                        inp.set_text(cmd)
+                        suggest.styles.display = "none"
                 return True
 
         row = inp.cursor_location[0]
@@ -852,7 +925,6 @@ class LaiTuiApp(App[None]):
             suggest.styles.display != "none"
             and self._suggest_cmds
             and text.startswith("/")
-            and " " not in text
             and "\n" not in text
         ):
             idx = suggest.highlighted or 0
@@ -861,6 +933,7 @@ class LaiTuiApp(App[None]):
                 suggest.styles.display = "none"
                 if chosen.endswith(" "):
                     event.composer.set_text(chosen)
+                    self._update_command_suggestions(chosen)
                     return
                 text = chosen.strip()
 
@@ -937,6 +1010,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--temperature", type=float, default=config.DEFAULT_TEMPERATURE, help=t("cli.arg.temperature"))
     p.add_argument("--max-tokens", type=int, default=config.DEFAULT_MAX_TOKENS, help=t("cli.arg.max_tokens"))
     p.add_argument("--no-think", action="store_true", help=t("cli.arg.no_think"))
+    p.add_argument("-c", "--continue", dest="continue_session", action="store_true", help=t("cli.arg.continue"))
     p.add_argument("--lang", default=None, help=t("cli.arg.lang"))
     p.add_argument("--name", default="", help=t("cli.arg.name"))
     p.add_argument("-V", "--version", action="version", version=f"LAI v{__version__}")
@@ -957,5 +1031,9 @@ def run_tui() -> None:
         assistant_name_override=args.name,
         think=not args.no_think,
     )
-    app = LaiTuiApp(session=session, preload_files=args.files)
+    app = LaiTuiApp(
+        session=session,
+        preload_files=args.files,
+        continue_session=args.continue_session,
+    )
     app.run()
