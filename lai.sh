@@ -121,7 +121,7 @@ cmd_sync() {
       echo "[lai] 自动检测到远程 GPU: ${gpu}"
     else
       gpu="L4"
-      echo "[lai] 未能自动识别远程 GPU，默认使用: ${gpu}（可手动传 /sync T4）"
+      echo "[lai] 未能自动识别远程 GPU，默认使用: ${gpu}（可手动传 /colab sync T4）"
     fi
   fi
   resolve_preset "$gpu"

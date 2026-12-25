@@ -76,6 +76,7 @@
   "cmd.desc.skills": "查看当前已加载的本地 Skills 与工具",
   "cmd.desc.colab": "管理 Google Colab GPU 实例（/colab start [L4|T4] | sync | stop）",
   "cmd.desc.connect": "管理聊天平台连接器（/connect <平台> [start|config|status|logs|send|stop]）",
+  "cmd.desc.cred": "安全管理本地凭证（/cred list | add <别名> | del <别名>）",
   "cmd.desc.schedule": "查看或控制后台定时提醒调度（/schedule [start|stop|remove <id>]）",
   "cmd.desc.daemon": "查看、重启或停止本地常驻进程 lai-daemon（/daemon [restart|status|stop]）",
   "cmd.desc.model": "切换或配置模型（/model <模型> | config | test | remove）",
@@ -129,7 +130,7 @@
   "cmd.skills.state_lazy": "按需加载",
   "cmd.skills.domain_label": "领域/指令",
 
-  "cmd.status.panel_title": "[bold cyan]💻 Status[/bold cyan]",
+  "cmd.status.panel_title": "[bold cyan]💻 运行状态[/bold cyan]",
   "cmd.status.pipe_running": "本地共享通道: 运行中 (PID {pid} · 127.0.0.1:{port} · SSH: {ssh})",
   "cmd.status.pipe_stopped": "本地共享通道: 未运行",
   "cmd.status.services_line": "后台托管服务: {services}",
@@ -284,6 +285,7 @@
   "cmd.connect.failed": "启动 {title} 连接器失败:\n{err}",
 
   "model.incomplete_profile": "模型配置 `{name}` 缺少 base_url、model 或 api_key。",
+  "backend.status_summary": "推理后端: {title} ({profile})\n接口地址: {endpoint}\n当前模型: {model}\n上下文窗: {ctx_size:,} tokens\n健康状态: {health}",
   "cmd.model.panel_title": "[bold cyan]🤖 Model[/bold cyan]",
   "cmd.model.builtin_line": "内置（{title}）",
   "cmd.model.not_configured": "{title} · 未配置 Key（运行 `/model config {name}`）",
@@ -311,7 +313,7 @@
   "cli.arg.max_tokens": "单次最大生成 token",
   "cli.arg.no_think": "启动时关闭思考模式（默认开启）",
   "cli.arg.continue": "继续当前目录最近一次对话",
-  "cli.arg.lang": "界面语言（en 或 zh；默认读取 LAI_LANG，未设置时为 en）",
+  "cli.arg.lang": "界面语言（en 或 zh；默认读取 LAI_LANG，未设置时为 zh）",
   "cli.arg.name": "覆盖当前助手显示名（默认读取 .lai/LAI.md 的 name 字段）",
   "cli.arg.model": "覆盖当前激活的模型（如 colab、deepseek/deepseek-flash）",
 

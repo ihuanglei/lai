@@ -103,13 +103,7 @@ if ($pathAdded) {
     Write-Host ""
 }
 
-if (-not (Get-Command colab -ErrorAction SilentlyContinue)) {
-    Write-Warn "'colab' CLI was not found in PATH. Install google-colab-cli before running 'lai start'."
-    Write-Host ""
-}
-
 Write-Host "Next steps:"
-Write-Host "  lai chat       # Launch full-screen TUI (run /start inside TUI to start Colab)"
-Write-Host "  lai start      # Start Colab L4 GPU runtime and initialize Ollama"
+Write-Host "  lai            # Launch full-screen TUI (run /model config deepseek or /colab start)"
 Write-Host "  lai update     # Check and apply future updates"
-Write-Host "  lai stop       # Release Colab runtime to stop billing"
+Write-Host "  lai help       # Show all CLI commands"

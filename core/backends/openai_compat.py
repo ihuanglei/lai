@@ -474,12 +474,14 @@ class OpenAICompatBackend(InferenceBackend):
                     status_line = f"OK ({elapsed_ms} ms)"
                 except urllib.error.HTTPError as exc2:
                     raise RuntimeError(_extract_http_error(exc2)) from exc2
-            return (
-                f"Backend:  {self.spec.title} ({self.profile_name})\n"
-                f"Endpoint: {self.spec.base_url}\n"
-                f"Model:    {self.remote_model}\n"
-                f"Context:  {self.ctx_size:,} tokens\n"
-                f"Health:   {status_line}"
+            return t(
+                "backend.status_summary",
+                title=self.spec.title,
+                profile=self.profile_name,
+                endpoint=self.spec.base_url,
+                model=self.remote_model,
+                ctx_size=self.ctx_size,
+                health=status_line,
             )
 
         return progress_runner(t("pipe.fetching_status"), _probe)

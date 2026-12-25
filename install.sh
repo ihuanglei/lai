@@ -78,7 +78,7 @@ echo "  Install dir : ${INSTALL_DIR}"
 echo "  Command     : ${WRAPPER}"
 echo ""
 
-# 5. PATH & colab CLI reminders
+# 5. PATH reminder
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *)
@@ -90,13 +90,7 @@ case ":${PATH}:" in
     ;;
 esac
 
-if ! command -v colab >/dev/null 2>&1; then
-  warn "'colab' CLI was not found in PATH. Install google-colab-cli before running 'lai start'."
-  echo ""
-fi
-
 echo "Next steps:"
-echo "  lai chat       # Launch full-screen TUI (run /start inside TUI to start Colab)"
-echo "  lai start      # Start Colab L4 GPU runtime and initialize Ollama"
+echo "  lai            # Launch full-screen TUI (run /model config deepseek or /colab start)"
 echo "  lai update     # Check and apply future updates"
-echo "  lai stop       # Release Colab runtime to stop billing"
+echo "  lai help       # Show all CLI commands"

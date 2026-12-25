@@ -94,6 +94,11 @@ class SkillCommandMeta:
     description: str
     skill_name: str
     takes_arg: bool = False
+    desc_key: str = ""
+
+    @property
+    def desc(self) -> str:
+        return t(self.desc_key) if self.desc_key else self.description
 
     @property
     def completion_text(self) -> str:
@@ -188,6 +193,7 @@ class SkillRegistry:
                         description=str(meta.get("command_desc") or desc),
                         skill_name=name,
                         takes_arg=bool(meta.get("command_takes_arg", False)),
+                        desc_key=str(meta.get("command_desc_key") or "").strip(),
                     )
 
                 item = SkillMeta(

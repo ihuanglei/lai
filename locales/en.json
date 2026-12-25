@@ -76,6 +76,7 @@
   "cmd.desc.skills": "List discovered local Skills and tools",
   "cmd.desc.colab": "Manage Google Colab GPU runtime (/colab start [L4|T4] | sync | stop)",
   "cmd.desc.connect": "Manage chat connectors (/connect <platform> [start|config|status|logs|send|stop])",
+  "cmd.desc.cred": "Manage local credentials securely (/cred list | add <alias> | del <alias>)",
   "cmd.desc.schedule": "View or control background scheduled reminders (/schedule [start|stop|remove <id>])",
   "cmd.desc.daemon": "Inspect, restart, or stop local lai-daemon (/daemon [restart|status|stop])",
   "cmd.desc.model": "Switch or configure model (/model <model> | config | test | remove)",
@@ -284,6 +285,7 @@
   "cmd.connect.failed": "Failed to start {title} connector:\n{err}",
 
   "model.incomplete_profile": "Model profile `{name}` is missing base_url, model, or api_key.",
+  "backend.status_summary": "Backend:  {title} ({profile})\nEndpoint: {endpoint}\nModel:    {model}\nContext:  {ctx_size:,} tokens\nHealth:   {health}",
   "cmd.model.panel_title": "[bold cyan]🤖 Model[/bold cyan]",
   "cmd.model.builtin_line": "Built-in ({title})",
   "cmd.model.not_configured": "{title} · not configured (run `/model config {name}`)",
@@ -311,7 +313,7 @@
   "cli.arg.max_tokens": "Max output tokens per turn",
   "cli.arg.no_think": "Disable thinking mode on startup (enabled by default)",
   "cli.arg.continue": "Continue the latest conversation in the current directory",
-  "cli.arg.lang": "UI language (en or zh; default from LAI_LANG or en)",
+  "cli.arg.lang": "UI language (en or zh; default from LAI_LANG or zh)",
   "cli.arg.name": "Override assistant display name (defaults to `name:` in .lai/LAI.md)",
   "cli.arg.model": "Override active model (e.g. colab, deepseek/deepseek-flash)",
 

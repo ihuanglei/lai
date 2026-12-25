@@ -1,6 +1,6 @@
 """Lightweight stdlib-only i18n helper shared across core/ and all UI frontends.
 
-Default locale is ``en``. Override via the ``LAI_LANG`` environment variable
+Default locale is ``zh``. Override via the ``LAI_LANG`` environment variable
 (``en`` or ``zh``) or switch dynamically at runtime via :func:`set_lang`.
 """
 
@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-DEFAULT_LANG = "en"
+DEFAULT_LANG = "zh"
 SUPPORTED_LANGS = ("en", "zh")
 LOCALES_DIR = Path(__file__).resolve().parents[1] / "locales"
 

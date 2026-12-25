@@ -126,7 +126,7 @@ class CommandRegistry:
         items = [(s.completion_text, s.desc) for s in self._specs]
         if registry is not None:
             for sc in registry.skill_commands():
-                items.append((sc.completion_text, sc.description))
+                items.append((sc.completion_text, sc.desc))
         return items
 
     def complete(self, raw_input: str, registry: Any | None = None) -> list[tuple[str, str]]:
@@ -172,7 +172,7 @@ class CommandRegistry:
         lines = [f"{s.name:<10} {s.desc}" for s in self._specs]
         if registry is not None:
             for sc in registry.skill_commands():
-                lines.append(f"{sc.name:<10} {sc.description}")
+                lines.append(f"{sc.name:<10} {sc.desc}")
         return lines
 
     def dispatch(

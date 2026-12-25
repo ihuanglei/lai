@@ -4,7 +4,8 @@ title: 本地凭证中心
 description: 统一管理用户本地连接凭证（查看脱敏别名清单，或触发本地终端安全录入新凭证，密码绝不经过模型）
 entry: scripts/cred_store.py
 command: /cred
-command_desc: 本地安全管理数据库凭证（/cred add <别名> · 密码不上云）
+command_desc_key: cmd.desc.cred
+command_desc: 安全管理本地凭证（/cred list | add <别名> | del <别名>）
 enabled: true
 confirm: false
 ---
