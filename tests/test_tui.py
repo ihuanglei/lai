@@ -30,14 +30,20 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self._old_root = os.environ.get("LAI_FILES_ROOT")
+        self._old_secrets = os.environ.get("LAI_SECRETS_FILE")
         os.environ["LAI_FILES_ROOT"] = self._tmp.name
         self.tmp_path = Path(self._tmp.name)
+        os.environ["LAI_SECRETS_FILE"] = str(self.tmp_path / ".secrets.json")
 
     def tearDown(self) -> None:
         if self._old_root is None:
             os.environ.pop("LAI_FILES_ROOT", None)
         else:
             os.environ["LAI_FILES_ROOT"] = self._old_root
+        if self._old_secrets is None:
+            os.environ.pop("LAI_SECRETS_FILE", None)
+        else:
+            os.environ["LAI_SECRETS_FILE"] = self._old_secrets
         self._tmp.cleanup()
 
     def _make_zero_skill_app(self, auto_connect: bool = False) -> LaiTuiApp:
@@ -199,7 +205,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
         async with app_fail.run_test(size=(100, 30)) as pilot:
             await pilot.pause(0.15)
             self.assertEqual(app_fail._conn_state, "offline")
-            self.assertTrue(any("session not found" in str(w.render()) for w in app_fail.query(".event-err")))
+            self.assertTrue(any("session not found" in str(w.render()) for w in app_fail.query(".event-warn")))
 
 
 if __name__ == "__main__":

@@ -16,8 +16,17 @@ from typing import Any
 
 import config
 from core.attachments import Attachment, grab_clipboard_attachment, load_attachment
+from core.backends import (
+    BackendContext,
+    DEFAULT_MODEL_NAME,
+    InferenceBackend,
+    canonical_model_id,
+    create_backend,
+    get_active_model_name,
+    resolve_model_target,
+    set_active_model_name,
+)
 from core.i18n import t
-from core.pipe import PersistentColabPipe
 from core.skills import SkillRegistry
 from core.workspace import get_workspace_dir
 
@@ -332,7 +341,8 @@ class ChatSession:
     memory_chars: int = 0
     prompt_date: str = ""
     _profile_mtimes: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    remote_pipe: PersistentColabPipe | None = None
+    model_profile: str = ""
+    remote_pipe: InferenceBackend | None = None
     last_exported_file: Path | None = None
     session_id: str = field(default_factory=_new_session_id)
     persist: bool = True
@@ -340,10 +350,75 @@ class ChatSession:
     def __post_init__(self) -> None:
         self.refresh_system_prompt(reset_messages=True)
 
-    def get_pipe(self) -> PersistentColabPipe:
+    @property
+    def active_model_profile(self) -> str:
+        raw = (self.model_profile or get_active_model_name() or DEFAULT_MODEL_NAME).strip().lower()
+        resolved = resolve_model_target(raw)
+        return canonical_model_id(*resolved) if resolved is not None else DEFAULT_MODEL_NAME
+
+    @property
+    def active_backend_short_name(self) -> str:
+        """Read-only compact label for the active backend without triggering lazy instantiation."""
+        if self.remote_pipe is not None:
+            return self.remote_pipe.short_name
+        resolved = resolve_model_target(self.active_model_profile)
+        if resolved is not None:
+            spec, opt = resolved
+            if opt is not None and opt.id:
+                return opt.id
+            return spec.title or spec.name
+        return self.active_model_profile
+
+    def _backend_context(self) -> BackendContext:
+        return BackendContext(session_name=self.session, remote_dir=self.remote_dir)
+
+    def get_pipe(self) -> InferenceBackend:
         if self.remote_pipe is None:
-            self.remote_pipe = PersistentColabPipe(self.session, self.remote_dir)
+            target = self.active_model_profile
+            try:
+                self.remote_pipe = create_backend(target, context=self._backend_context())
+            except ValueError:
+                self.model_profile = DEFAULT_MODEL_NAME
+                self.remote_pipe = create_backend(DEFAULT_MODEL_NAME, context=self._backend_context())
         return self.remote_pipe
+
+    def switch_model(self, profile_name: str, *, persist_default: bool = True) -> InferenceBackend:
+        """Hot-switch the active inference backend/model without clearing conversation messages."""
+        raw = (profile_name or DEFAULT_MODEL_NAME).strip().lower()
+        resolved = resolve_model_target(raw)
+        if resolved is None:
+            raise ValueError(f"Unknown model `{raw}`.")
+        canon = canonical_model_id(*resolved)
+        new_backend = create_backend(canon, context=self._backend_context())
+        if persist_default:
+            set_active_model_name(canon)
+        self.close()
+        self.model_profile = canon
+        self.remote_pipe = new_backend
+        return new_backend
+
+    def effective_ctx_size(self) -> int:
+        """Return the context window size (tokens) of the active inference backend."""
+        pipe = self.remote_pipe
+        if pipe is not None and getattr(pipe, "ctx_size", 0):
+            return int(pipe.ctx_size)
+        resolved = resolve_model_target(self.active_model_profile)
+        if resolved is not None:
+            spec, opt = resolved
+            if opt is not None and opt.ctx_size:
+                return int(opt.ctx_size)
+            if spec.default_ctx_size:
+                return int(spec.default_ctx_size)
+        return config.CTX_SIZE
+
+    def abort_active_stream(self) -> None:
+        """Abort any in-flight backend stream without clearing `remote_pipe` mid-turn."""
+        pipe = self.remote_pipe
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:
+                pass
 
     def close(self) -> None:
         if self.remote_pipe is not None:

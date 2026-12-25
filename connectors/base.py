@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
+from core.backends import create_backend, get_active_model_name, resolve_model_target
 from core.commands import commands
 from core.engine import AgentEngine
 from core.events import (
@@ -24,7 +25,6 @@ from core.events import (
     ThinkingEvent,
     WarningEvent,
 )
-from core.pipe import PersistentColabPipe
 from core.protocols import UIAdapter
 from core.session import ChatSession, append_error_log
 
@@ -278,6 +278,7 @@ class ChannelBridge:
         allowed_chats: set[str] | None = None,
         interaction_timeout: float = _INTERACTION_TIMEOUT_SEC,
         pipe_factory: Callable[[str, str], Any] | None = None,
+        local_daemon_pipe_provider: Callable[[], Any] | None = None,
     ) -> None:
         self.callbacks = callbacks
         self.session_name = session_name
@@ -286,10 +287,12 @@ class ChannelBridge:
         self.allowed_users = {u.strip() for u in (allowed_users or set()) if u.strip()}
         self.allowed_chats = {c.strip() for c in (allowed_chats or set()) if c.strip()}
         self.interaction_timeout = interaction_timeout
-        self._pipe_factory = pipe_factory or (lambda s, r: PersistentColabPipe(s, r))
+        self._custom_pipe_factory = pipe_factory
+        self._local_daemon_pipe_provider = local_daemon_pipe_provider
 
         self._shared_pipe: Any = None
         self._sessions: dict[str, ChatSession] = {}
+        self._session_models: dict[str, str] = {}
         self._sessions_lock = threading.Lock()
         self._inference_lock = threading.Lock()
         self._pending: dict[str, _PendingInteraction] = {}
@@ -297,10 +300,47 @@ class ChannelBridge:
         self._seen_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._seen_lock = threading.Lock()
 
-    def _get_shared_pipe(self) -> Any:
+    def set_local_daemon_pipe_provider(self, provider: Callable[[], Any] | None) -> None:
+        """Register an in-process shared daemon pipe provider used only by daemon-backed models."""
+        self._local_daemon_pipe_provider = provider
+
+    def _get_custom_pipe(self) -> Any:
+        assert self._custom_pipe_factory is not None
         if self._shared_pipe is None:
-            self._shared_pipe = self._pipe_factory(self.session_name, self.remote_dir)
+            self._shared_pipe = self._custom_pipe_factory(self.session_name, self.remote_dir)
         return self._shared_pipe
+
+    def _sync_session_backend(self, chat_id: str, sess: ChatSession) -> None:
+        """Bind or refresh `sess.remote_pipe` based on custom factory or live active model."""
+        if self._custom_pipe_factory is not None:
+            if sess.remote_pipe is None:
+                sess.remote_pipe = self._get_custom_pipe()
+            return
+
+        # Respect explicit per-chat `/model` overrides; otherwise follow the global active default
+        target = sess.model_profile or get_active_model_name()
+        prev_target = self._session_models.get(chat_id)
+        if prev_target == target and sess.remote_pipe is not None:
+            return
+
+        if sess.remote_pipe is not None:
+            try:
+                sess.remote_pipe.close()
+            except Exception:
+                pass
+            sess.remote_pipe = None
+
+        resolved = resolve_model_target(target)
+        uses_daemon = bool(resolved and resolved[0].uses_local_daemon)
+        if uses_daemon and self._local_daemon_pipe_provider is not None:
+            sess.remote_pipe = self._local_daemon_pipe_provider()
+        else:
+            sess.remote_pipe = create_backend(
+                target,
+                session_name=self.session_name,
+                remote_dir=self.remote_dir,
+            )
+        self._session_models[chat_id] = target
 
     def get_session(self, chat_id: str) -> ChatSession:
         with self._sessions_lock:
@@ -312,8 +352,8 @@ class ChannelBridge:
                     think=self.think,
                     persist=False,
                 )
-                sess.remote_pipe = self._get_shared_pipe()
                 self._sessions[chat_id] = sess
+            self._sync_session_backend(chat_id, sess)
             return sess
 
     def _is_duplicate(self, message_id: str) -> bool:

@@ -16,6 +16,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.backends import (
+    DEFAULT_MODEL_NAME,
+    canonical_model_id,
+    create_backend,
+    get_model_spec,
+    get_provider_models,
+    is_model_configured,
+    list_model_specs,
+    list_selectable_models,
+    refresh_provider_models,
+    remove_api_key,
+    resolve_model_target,
+    save_api_key,
+)
 from core.compact import compact_session, format_compact_duration, format_compact_size
 from core.events import (
     AttachmentsChangedEvent,
@@ -24,13 +38,21 @@ from core.events import (
     ErrorEvent,
     InfoEvent,
     LanguageChangedEvent,
+    ModelChangedEvent,
     PanelEvent,
     SessionResumedEvent,
     ThinkingEvent,
     WarningEvent,
 )
 from core.i18n import get_lang, set_lang, t
-from core.pipe_daemon import daemon_rpc, ping_daemon, read_daemon_info, stop_pipe_daemon
+from core.pipe_daemon import (
+    daemon_rpc,
+    ensure_pipe_daemon,
+    ping_daemon,
+    read_daemon_info,
+    read_desired_services,
+    stop_pipe_daemon,
+)
 from core.protocols import UIAdapter
 from core.scheduler import list_schedules, remove_schedule
 from core.session import (
@@ -440,7 +462,9 @@ def _run_colab_launcher(session: ChatSession, ui: UIAdapter, action: str, arg: s
         ui.on_event(ErrorEvent(t("cmd.start.missing_script", path=str(launcher))))
         return
 
-    session.get_pipe().close()
+    resolved = resolve_model_target(session.active_model_profile)
+    if resolved is not None and resolved[0].uses_local_daemon:
+        session.close()
     stop_pipe_daemon(session.session)
     tail: collections.deque[str] = collections.deque(maxlen=25)
     last_progress = ""
@@ -501,7 +525,9 @@ def _run_colab_launcher(session: ChatSession, ui: UIAdapter, action: str, arg: s
         return
 
     try:
-        session.get_pipe().connect(progress_runner=ui.run_with_progress)
+        backend = session.switch_model(DEFAULT_MODEL_NAME, persist_default=True)
+        backend.connect(progress_runner=ui.run_with_progress)
+        ui.on_event(ModelChangedEvent(model_id=session.active_model_profile))
     except Exception as exc:
         ui.on_event(ErrorEvent(str(exc)))
         return
@@ -562,8 +588,22 @@ def _probe_existing_colab_session(session: ChatSession) -> str:
         return "absent"
 
 
-@commands.register("/start", "cmd.desc.start", completer=_static_subcommands([("L4", "L4 24GB (Qwen3.5-35B)"), ("T4", "T4 16GB (Qwen3-8B)")]))
-def cmd_start(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+def _colab_completer(completed: list[str], prefix: str) -> list[tuple[str, str]]:
+    if not completed:
+        return [
+            ("start", "Start Colab GPU runtime and connect"),
+            ("sync", "Sync scripts and resume Ollama model init"),
+            ("stop", "Release Colab runtime and stop billing"),
+        ]
+    if len(completed) == 1 and completed[0].lower() in ("start", "sync"):
+        return [
+            ("L4", "L4 24GB (Qwen3.5-35B)"),
+            ("T4", "T4 16GB (Qwen3-8B)"),
+        ]
+    return []
+
+
+def _colab_start(session: ChatSession, ui: UIAdapter, gpu_arg: str) -> None:
     state = ui.run_with_progress(
         t("cmd.start.checking", session=session.session),
         lambda: _probe_existing_colab_session(session),
@@ -578,16 +618,10 @@ def cmd_start(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     if state == "timeout":
         ui.on_event(WarningEvent(t("cmd.start.probe_timeout", session=session.session)))
         return
-    _run_colab_launcher(session, ui, "start", arg)
+    _run_colab_launcher(session, ui, "start", gpu_arg)
 
 
-@commands.register("/sync", "cmd.desc.sync", completer=_static_subcommands([("L4", "L4 24GB (Qwen3.5-35B)"), ("T4", "T4 16GB (Qwen3-8B)")]))
-def cmd_sync(session: ChatSession, ui: UIAdapter, arg: str) -> None:
-    _run_colab_launcher(session, ui, "sync", arg)
-
-
-@commands.register("/stop", "cmd.desc.stop")
-def cmd_stop(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+def _colab_stop(session: ChatSession, ui: UIAdapter) -> None:
     yes_label = t("cmd.stop.confirm_yes")
     no_label = t("cmd.stop.confirm_no")
     ans = ui.ask_user(
@@ -598,7 +632,9 @@ def cmd_stop(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         ui.on_event(InfoEvent(t("cmd.stop.cancelled")))
         return
 
-    session.get_pipe().close()
+    resolved = resolve_model_target(session.active_model_profile)
+    if resolved is not None and resolved[0].uses_local_daemon:
+        session.close()
     stop_pipe_daemon(session.session)
 
     def _run_stop() -> subprocess.CompletedProcess[str]:
@@ -622,16 +658,26 @@ def cmd_stop(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(InfoEvent(t("cmd.stop.done", session=session.session)))
 
 
-def _escape_markup(text: str) -> str:
-    """Escape Rich markup brackets safely without importing UI libraries in core."""
-    return (text or "").replace("[", "\\[")
+@commands.register("/colab", "cmd.desc.colab", takes_arg=True, completer=_colab_completer)
+def cmd_colab(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+    parts = arg.strip().split(None, 1)
+    action = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if action == "start":
+        _colab_start(session, ui, rest)
+        return
+    if action == "sync":
+        _run_colab_launcher(session, ui, "sync", rest)
+        return
+    if action == "stop":
+        _colab_stop(session, ui)
+        return
+    ui.on_event(WarningEvent(t("cmd.colab.usage")))
 
 
 def _format_service_badge(name: str, running: bool) -> str:
-    safe_name = _escape_markup(name)
-    if running:
-        return f"[#9ece6a]● {safe_name}[/#9ece6a]"
-    return f"[#f7768e]○ {safe_name}[/#f7768e]"
+    return f"● {name}" if running else f"○ {name}"
 
 
 @commands.register(
@@ -656,7 +702,7 @@ def cmd_daemon(session: ChatSession, ui: UIAdapter, arg: str) -> None:
             return
         ssh_state = t("cmd.status.ssh_on") if pong.get("alive") else t("cmd.status.ssh_off")
         lines = [
-            _escape_markup(t("cmd.status.pipe_running", pid=info["pid"], port=info["port"], ssh=ssh_state))
+            t("cmd.status.pipe_running", pid=info["pid"], port=info["port"], ssh=ssh_state)
         ]
         svc_resp = daemon_rpc(session.session, {"cmd": "svc_list"}, auto_start=False, timeout=1.5)
         if svc_resp and svc_resp.get("type") == "services":
@@ -665,11 +711,11 @@ def cmd_daemon(session: ChatSession, ui: UIAdapter, arg: str) -> None:
                 if sname == "pipe":
                     continue
                 lines.append(f"  {_format_service_badge(sname, bool(svc.get('running')))}")
-        ui.on_event(PanelEvent(title=t("cmd.daemon.panel_title"), body="\n".join(lines), markup=True))
+        ui.on_event(PanelEvent(title=t("cmd.daemon.panel_title"), body="\n".join(lines)))
         return
 
     if action == "stop":
-        session.get_pipe().close()
+        session.close()
         stopped = stop_pipe_daemon(session.session)
         if stopped:
             ui.on_event(InfoEvent(t("cmd.daemon.stopped")))
@@ -678,20 +724,32 @@ def cmd_daemon(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         return
 
     if action == "restart":
-        # Remember running connector services so we can restore them after daemon restarts
-        running_connectors: list[str] = []
+        resolved = resolve_model_target(session.active_model_profile)
+        uses_daemon = bool(resolved and resolved[0].uses_local_daemon)
+
+        # Combine currently running connectors with persisted desired connectors so none are lost
+        running_connectors: list[str] = list(read_desired_services(session.session).keys())
         svc_resp = daemon_rpc(session.session, {"cmd": "svc_list"}, auto_start=False, timeout=1.5)
         if svc_resp and svc_resp.get("type") == "services":
             for svc in svc_resp.get("services") or []:
                 sname = str(svc.get("name", ""))
-                if sname.startswith("connector:") and svc.get("running"):
+                if sname.startswith("connector:") and svc.get("running") and sname not in running_connectors:
                     running_connectors.append(sname)
 
-        def _do_restart() -> list[str]:
-            session.get_pipe().close()
+        def _do_restart() -> tuple[list[str], list[tuple[str, str]]]:
+            if uses_daemon:
+                session.close()
             stop_pipe_daemon(session.session)
-            session.get_pipe().connect(timeout=25.0)
+            ensure_pipe_daemon(
+                session.session,
+                session.remote_dir,
+                connect_remote=uses_daemon,
+                timeout=25.0,
+            )
+            if uses_daemon:
+                session.get_pipe().connect(timeout=25.0)
             restored: list[str] = []
+            failed: list[tuple[str, str]] = []
             for cname in running_connectors:
                 resp = daemon_rpc(
                     session.session,
@@ -707,14 +765,17 @@ def cmd_daemon(session: ChatSession, ui: UIAdapter, arg: str) -> None:
                     },
                     remote_dir=session.remote_dir,
                     auto_start=False,
-                    timeout=5.0,
+                    timeout=8.0,
                 )
                 if resp and resp.get("status") in ("started", "already_running"):
                     restored.append(cname)
-            return restored
+                else:
+                    err = str(resp.get("error") if resp else "no response")
+                    failed.append((cname, err))
+            return restored, failed
 
         try:
-            restored = ui.run_with_progress(t("cmd.daemon.restarting"), _do_restart)
+            restored, failed = ui.run_with_progress(t("cmd.daemon.restarting"), _do_restart)
         except Exception as exc:
             ui.on_event(ErrorEvent(t("cmd.daemon.restart_failed", err=str(exc))))
             return
@@ -723,14 +784,213 @@ def cmd_daemon(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         pid = info.get("pid", "-") if info else "-"
         extra = f" ({', '.join(restored)})" if restored else ""
         ui.on_event(InfoEvent(t("cmd.daemon.restarted", pid=pid, extra=extra)))
+        for cname, err in failed:
+            ui.on_event(WarningEvent(t("cmd.daemon.restore_failed", name=cname, err=err)))
         return
 
     ui.on_event(WarningEvent(t("cmd.daemon.usage")))
 
 
+def _model_completer(completed: list[str], prefix: str) -> list[tuple[str, str]]:
+    if not completed:
+        return list_selectable_models()
+    action = completed[0].lower()
+    if len(completed) == 1:
+        if action == "config":
+            return [(s.name, s.title) for s in list_model_specs(api_key_only=True)]
+        if action in ("use", "test"):
+            return list_selectable_models()
+        if action == "remove":
+            return [
+                (s.name, s.title)
+                for s in list_model_specs(api_key_only=True)
+                if is_model_configured(s.name)
+            ]
+    return []
+
+
+def _configure_provider_key(
+    session: ChatSession,
+    ui: UIAdapter,
+    spec: Any,
+    inline_key: str = "",
+) -> None:
+    if inline_key:
+        api_key = inline_key
+    else:
+        form = ui.prompt_form(
+            t("cmd.model.form_title", preset=spec.title),
+            [
+                {
+                    "key": "api_key",
+                    "label": "API Key",
+                    "default": "",
+                    "placeholder": "sk-...",
+                    "secret": True,
+                    "required": True,
+                    "focus": True,
+                },
+            ],
+            submit_label=t("tui.btn.submit"),
+        )
+        if not form:
+            ui.on_event(InfoEvent(t("cmd.model.form_cancelled")))
+            return
+        api_key = form.get("api_key", "").strip()
+
+    try:
+        saved = save_api_key(spec.name, api_key, activate=True)
+        live_models = ui.run_with_progress(
+            t("cmd.model.testing", name=saved.name),
+            lambda: refresh_provider_models(saved.name),
+        )
+        cur_resolved = resolve_model_target(session.active_model_profile)
+        target_id = (
+            session.active_model_profile
+            if (cur_resolved is not None and cur_resolved[0].name == saved.name)
+            else canonical_model_id(saved, live_models[0] if live_models else None)
+        )
+        session.switch_model(target_id, persist_default=True)
+        ui.on_event(ModelChangedEvent(model_id=session.active_model_profile))
+    except Exception as exc:
+        ui.on_event(ErrorEvent(str(exc)))
+        return
+    models_hint = ", ".join(opt.id for opt in live_models[:5])
+    ui.on_event(InfoEvent(t("cmd.model.saved", name=saved.name, model=models_hint or saved.title)))
+
+
+def _activate_model_target(session: ChatSession, ui: UIAdapter, target_id: str) -> None:
+    try:
+        backend = session.switch_model(target_id, persist_default=True)
+        backend.connect(progress_runner=ui.run_with_progress, timeout=15.0)
+        ui.on_event(ModelChangedEvent(model_id=session.active_model_profile))
+    except Exception as exc:
+        ui.on_event(ErrorEvent(str(exc)))
+        return
+    label = backend.remote_model or backend.display_label(connected=backend.is_alive())
+    ui.on_event(InfoEvent(t("cmd.model.switched", name=target_id, model=label)))
+
+
+@commands.register("/model", "cmd.desc.model", takes_arg=True, completer=_model_completer)
+def cmd_model(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+    parts = arg.strip().split()
+    action = parts[0].lower() if parts else "list"
+    target = parts[1].strip() if len(parts) > 1 else ""
+    api_specs = list_model_specs(api_key_only=True)
+    providers_str = " | ".join(s.name for s in api_specs)
+
+    if action == "list":
+        active_id = session.active_model_profile
+        active_resolved = resolve_model_target(active_id)
+        active_provider = active_resolved[0].name if active_resolved else ""
+        lines: list[str] = []
+        for spec in list_model_specs():
+            if not spec.requires_api_key:
+                badge = _format_service_badge(spec.name, active_provider == spec.name)
+                detail = t("cmd.model.builtin_line", title=spec.title)
+                lines.append(f"{badge}  {detail}")
+                continue
+
+            badge = _format_service_badge(spec.name, active_provider == spec.name)
+            if is_model_configured(spec.name):
+                provider_models = ui.run_with_progress(
+                    t("cmd.model.testing", name=spec.name),
+                    lambda n=spec.name: get_provider_models(n, refresh=True),
+                )
+                lines.append(f"{badge}  {spec.title}")
+                for opt in provider_models:
+                    full_id = canonical_model_id(spec, opt)
+                    opt_badge = _format_service_badge(full_id, active_id == full_id)
+                    lines.append(f"    {opt_badge}  ctx={opt.ctx_size:,}")
+            else:
+                detail = t("cmd.model.not_configured", title=spec.title, name=spec.name)
+                lines.append(f"{badge}  {detail}")
+        ui.on_event(PanelEvent(t("cmd.model.panel_title"), "\n".join(lines)))
+        return
+
+    if action == "config":
+        if not target:
+            ui.on_event(WarningEvent(t("cmd.model.config_usage", providers=providers_str)))
+            return
+        spec = get_model_spec(target)
+        if spec is None or not spec.requires_api_key:
+            ui.on_event(WarningEvent(t("cmd.model.unknown_provider", name=target, providers=providers_str)))
+            return
+        inline_key = parts[2].strip() if len(parts) > 2 else ""
+        _configure_provider_key(session, ui, spec, inline_key=inline_key)
+        return
+
+    if action == "test":
+        check_target = target or session.active_model_profile
+        resolved = resolve_model_target(check_target)
+        if resolved is None:
+            avail = " | ".join(mid for mid, _ in list_selectable_models()) or providers_str
+            ui.on_event(WarningEvent(t("cmd.model.unknown_provider", name=check_target, providers=avail)))
+            return
+        spec, opt = resolved
+        if not is_model_configured(spec.name):
+            ui.on_event(WarningEvent(t("cmd.model.need_config", name=spec.name)))
+            return
+        canon = canonical_model_id(spec, opt)
+        try:
+            backend = create_backend(
+                canon,
+                session_name=session.session,
+                remote_dir=session.remote_dir,
+            )
+            try:
+                status_out = ui.run_with_progress(
+                    t("cmd.model.testing", name=canon),
+                    lambda: backend.request_status(),
+                )
+            finally:
+                backend.close()
+        except Exception as exc:
+            ui.on_event(ErrorEvent(t("cmd.model.test_failed", name=canon, err=str(exc))))
+            return
+        ui.on_event(PanelEvent(t("cmd.model.test_title", name=canon), status_out))
+        return
+
+    if action == "remove":
+        if not target:
+            ui.on_event(WarningEvent(t("cmd.model.usage")))
+            return
+        spec = get_model_spec(target)
+        if spec is not None and not spec.requires_api_key:
+            ui.on_event(WarningEvent(t("cmd.model.cannot_remove_builtin", name=spec.name)))
+            return
+        if not remove_api_key(target):
+            ui.on_event(WarningEvent(t("cmd.model.not_found", name=target)))
+            return
+        active_resolved = resolve_model_target(session.active_model_profile)
+        if active_resolved is not None and active_resolved[0].name == target.lower():
+            session.switch_model(DEFAULT_MODEL_NAME, persist_default=True)
+            ui.on_event(ModelChangedEvent(model_id=session.active_model_profile))
+        ui.on_event(InfoEvent(t("cmd.model.removed", name=target)))
+        return
+
+    # Direct switch: `/model <model>` or `/model use <model>`
+    switch_raw = target if action == "use" else parts[0]
+    if not switch_raw:
+        ui.on_event(WarningEvent(t("cmd.model.usage")))
+        return
+    resolved = resolve_model_target(switch_raw)
+    if resolved is None:
+        avail = " | ".join(mid for mid, _ in list_selectable_models()) or providers_str
+        ui.on_event(WarningEvent(t("cmd.model.unknown_provider", name=switch_raw, providers=avail)))
+        return
+    spec, opt = resolved
+    if not is_model_configured(spec.name):
+        ui.on_event(WarningEvent(t("cmd.model.need_config", name=spec.name)))
+        return
+    _activate_model_target(session, ui, canonical_model_id(spec, opt))
+
+
 @commands.register("/status", "cmd.desc.status")
 def cmd_status(session: ChatSession, ui: UIAdapter, arg: str) -> None:
-    pipe_line = t("cmd.status.pipe_stopped")
+    resolved = resolve_model_target(session.active_model_profile)
+    uses_daemon = bool(resolved and resolved[0].uses_local_daemon)
+
     try:
         out = session.get_pipe().request_status(progress_runner=ui.run_with_progress)
     except Exception as exc:
@@ -741,9 +1001,9 @@ def cmd_status(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     pong = ping_daemon(info, connect_remote=False, timeout=1.5) if info else None
     header_lines: list[str] = []
     if info and pong and pong.get("type") == "pong":
-        ssh_state = t("cmd.status.ssh_on") if pong.get("alive") else t("cmd.status.ssh_off")
-        header_lines.append(
-            _escape_markup(
+        if uses_daemon:
+            ssh_state = t("cmd.status.ssh_on") if pong.get("alive") else t("cmd.status.ssh_off")
+            header_lines.append(
                 t(
                     "cmd.status.pipe_running",
                     pid=info["pid"],
@@ -751,7 +1011,6 @@ def cmd_status(session: ChatSession, ui: UIAdapter, arg: str) -> None:
                     ssh=ssh_state,
                 )
             )
-        )
         svc_resp = daemon_rpc(session.session, {"cmd": "svc_list"}, auto_start=False, timeout=1.5)
         if svc_resp and svc_resp.get("type") == "services":
             svc_parts: list[str] = []
@@ -762,12 +1021,17 @@ def cmd_status(session: ChatSession, ui: UIAdapter, arg: str) -> None:
                 svc_parts.append(_format_service_badge(sname, bool(svc.get("running"))))
             if svc_parts:
                 header_lines.append(t("cmd.status.services_line", services="  ".join(svc_parts)))
-    else:
-        header_lines.append(_escape_markup(pipe_line))
+    elif uses_daemon:
+        header_lines.append(t("cmd.status.pipe_stopped"))
 
-    header = "\n".join(header_lines)
-    body = f"{header}\n\n{_escape_markup(out)}".strip() if out else header
-    ui.on_event(PanelEvent(title=t("cmd.status.panel_title"), body=body, markup=True))
+    parts = [p for p in (out.strip(), "\n".join(header_lines).strip()) if p]
+    if uses_daemon and len(parts) == 2:
+        # For daemon-backed Colab, show local pipe & services above remote GPU output
+        body = f"{parts[1]}\n\n{parts[0]}"
+    else:
+        body = "\n\n".join(parts)
+    if body:
+        ui.on_event(PanelEvent(title=t("cmd.status.panel_title"), body=body))
 
 
 @commands.register(
@@ -847,17 +1111,9 @@ def cmd_schedule(session: ChatSession, ui: UIAdapter, arg: str) -> None:
 @commands.register("/usage", "cmd.desc.usage")
 def cmd_usage(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     mins = (time.monotonic() - session.session_started_at) / 60.0
+    provider_usage = session.get_pipe().usage_summary(progress_runner=ui.run_with_progress)
 
-    def _query_colab() -> str:
-        res = subprocess.run(["colab", "usage"], capture_output=True, text=True, timeout=15)
-        return (res.stdout or res.stderr or "").strip()
-
-    try:
-        colab_out = ui.run_with_progress(t("cmd.usage.querying"), _query_colab)
-    except Exception as exc:
-        colab_out = t("cmd.usage.failed", exc=exc)
-
-    body_lines = ([colab_out, ""] if colab_out else []) + [
+    body_lines = ([provider_usage, ""] if provider_usage else []) + [
         t(
             "cmd.usage.summary",
             turns=session.user_turns(),
@@ -1104,7 +1360,7 @@ def cmd_update(session: ChatSession, ui: UIAdapter, arg: str) -> None:
 def cmd_help(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(
         PanelEvent(
-            title=f"[bold cyan]{t('cmd.help_header')}[/bold cyan]",
+            title=t("cmd.help_header"),
             body="\n".join(commands.help_lines(session.registry)),
         )
     )

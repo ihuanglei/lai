@@ -61,6 +61,11 @@ def auto_compact_threshold(ctx_size: int | None = None) -> int:
     return max(12000, int(effective_ctx * 1.8))
 
 
+def context_budget_chars(ctx_size: int | None = None) -> int:
+    """Return the nominal character budget corresponding to 100% of the context window."""
+    return max(12000, int(auto_compact_threshold(ctx_size) / 0.75))
+
+
 def _max_transcript_chars(ctx_size: int | None = None) -> int:
     """Return a safe upper bound for the transcript sent to the summarizer."""
     effective_ctx = config.CTX_SIZE if ctx_size is None else ctx_size
@@ -274,7 +279,11 @@ def compact_session(
             reason="nothing_to_compact",
         )
 
-    prompt_messages = build_compaction_messages(old_msgs, focus=focus)
+    prompt_messages = build_compaction_messages(
+        old_msgs,
+        focus=focus,
+        ctx_size=session.effective_ctx_size(),
+    )
     started = time.monotonic()
     try:
         summary = _collect_summary_from_pipe(session, ui, prompt_messages)

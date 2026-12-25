@@ -14,9 +14,10 @@ from typing import Any
 import config  # noqa: F401 - triggers `.env` loading
 from connectors.base import BaseConnector, ConnectorSpec
 from core.pipe_daemon import daemon_rpc
-from core.workspace import PROJECT_ROOT, get_workspace_dir
+from core.secrets import SECRETS_FILE as CORE_SECRETS_FILE, get_secrets_path, read_secrets, update_secrets
+from core.workspace import get_workspace_dir
 
-SECRETS_FILE = PROJECT_ROOT / ".secrets.json"
+SECRETS_FILE = CORE_SECRETS_FILE
 
 _PROVIDER_MODULES: dict[str, Any] = {}
 _CONNECTORS: dict[str, ConnectorSpec] = {}
@@ -52,36 +53,13 @@ def get_connector_spec(platform: str) -> ConnectorSpec | None:
 
 
 def _secrets_path() -> Path:
-    return SECRETS_FILE
+    if SECRETS_FILE != CORE_SECRETS_FILE:
+        return SECRETS_FILE
+    return get_secrets_path()
 
 
-def _load_secrets_raw() -> dict[str, dict[str, Any]]:
-    path = _secrets_path()
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_secrets_raw(data: dict[str, dict[str, Any]]) -> None:
-    path = _secrets_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    else:
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-        finally:
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+def _load_secrets_raw() -> dict[str, Any]:
+    return read_secrets(path=_secrets_path())
 
 
 def load_connector_config(platform: str) -> dict[str, str]:
@@ -108,29 +86,31 @@ def save_connector_config(platform: str, values: dict[str, str]) -> Path:
     spec = get_connector_spec(platform)
     if spec is None:
         raise ValueError(f"Unknown connector platform: {platform}")
-    raw = _load_secrets_raw()
-    existing = raw.get(spec.name) or {}
-    existing_cfg = existing.get("config") if isinstance(existing.get("config"), dict) else {}
 
-    merged: dict[str, str] = {}
-    for f in spec.secret_fields:
-        key = str(f["key"])
-        if key in values:
-            val = str(values[key]).strip()
-            # Keep previous secret if user submitted an empty masked field during re-config
-            if not val and f.get("secret") and existing_cfg.get(key):
-                val = str(existing_cfg[key])
-            merged[key] = val
-        elif key in existing_cfg:
-            merged[key] = str(existing_cfg[key])
+    def _mutate(raw: dict[str, Any]) -> None:
+        existing = raw.get(spec.name) or {}
+        existing_cfg = existing.get("config") if isinstance(existing.get("config"), dict) else {}
 
-    raw[spec.name] = {
-        "type": f"connector:{spec.name}",
-        "note": spec.title,
-        "config": merged,
-    }
-    _save_secrets_raw(raw)
-    return _secrets_path()
+        merged: dict[str, str] = {}
+        for f in spec.secret_fields:
+            key = str(f["key"])
+            if key in values:
+                val = str(values[key]).strip()
+                # Keep previous secret if user submitted an empty masked field during re-config
+                if not val and f.get("secret") and existing_cfg.get(key):
+                    val = str(existing_cfg[key])
+                merged[key] = val
+            elif key in existing_cfg:
+                merged[key] = str(existing_cfg[key])
+
+        raw[spec.name] = {
+            "type": f"connector:{spec.name}",
+            "note": spec.title,
+            "config": merged,
+        }
+
+    _, saved_path = update_secrets(_mutate, path=_secrets_path())
+    return saved_path
 
 
 def is_connector_configured(platform: str) -> bool:

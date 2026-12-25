@@ -378,6 +378,7 @@ class SchedulerService:
         target = str(task.get("target", "")).strip()
 
         if action == "agent":
+            from core.backends import get_active_model_name, resolve_model_target
             from core.engine import AgentEngine
             from core.hooks import default_hooks
             from core.protocols import HeadlessUIAdapter
@@ -389,7 +390,9 @@ class SchedulerService:
                 think=False,
                 persist=False,
             )
-            if self._pipe_provider is not None:
+            resolved = resolve_model_target(get_active_model_name())
+            active_spec = resolved[0] if resolved is not None else None
+            if self._pipe_provider is not None and active_spec and active_spec.uses_local_daemon:
                 sess.remote_pipe = self._pipe_provider()
             ui = HeadlessUIAdapter(auto_approve=False)
             engine = AgentEngine(sess, ui, hooks=default_hooks(interactive=False))

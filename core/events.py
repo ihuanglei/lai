@@ -85,3 +85,8 @@ class AttachmentsChangedEvent:
 class SessionResumedEvent:
     title: str
     turns: int
+
+
+@dataclass(frozen=True)
+class ModelChangedEvent:
+    model_id: str

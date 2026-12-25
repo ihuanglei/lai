@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import threading
 import time
@@ -17,8 +16,7 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.events import AppFocus, Click, Key, Paste
-from textual.message import Message
+from textual.events import AppFocus, Click, Key
 from textual.timer import Timer
 from textual.widgets import Button, Collapsible, Input, Markdown, OptionList, Rule, Static, TextArea
 from textual.widgets._collapsible import CollapsibleTitle
@@ -27,18 +25,25 @@ from textual.widgets.option_list import Option
 import config
 import connectors.commands  # noqa: F401 - register optional /connect command in TUI
 from core import __version__
-from core.attachments import extract_local_paths_from_paste, read_clipboard_text
+from core.attachments import read_clipboard_text
 from core.commands import commands
-from core.compact import auto_compact_threshold
+from core.compact import SUMMARY_MARKER, context_budget_chars
 from core.engine import AgentEngine
 from core.i18n import set_lang, t
 from core.session import ChatSession, append_daily_log, append_error_log
-from core.workspace import copy_to_downloads, get_workspace_dir, open_local_file, reveal_local_file
+from core.updater import check_for_updates
 from ui.tui.adapter import TextualUIAdapter
 from ui.tui.modals import ConfirmExitModal
+from ui.tui.widgets import (
+    ChatComposer,
+    ExportCardWidget,
+    append_input_history,
+    format_tool_payload,
+    load_input_history,
+    render_panel_body,
+)
 
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-_MAX_TOOL_OUTPUT_PREVIEW = 4000
 _HERO_MASCOT = "\n".join(
     [
         "[#7aa2f7]     ▄▀████▄[/]",
@@ -49,18 +54,6 @@ _HERO_MASCOT = "\n".join(
 )
 
 
-def _short_model_name(raw_model: str) -> str:
-    """Format a HuggingFace or Ollama model identifier into a compact display label."""
-    name = (raw_model or "").strip()
-    if "/" in name:
-        name = name.rsplit("/", 1)[-1]
-    name = name.replace("-GGUF", "").replace("-gguf", "")
-    if ":" in name:
-        base, quant = name.split(":", 1)
-        return f"{base} ({quant})"
-    return name or "Ollama"
-
-
 def _compact_cwd() -> str:
     cwd = Path.cwd().resolve()
     home = Path.home().resolve()
@@ -69,154 +62,6 @@ def _compact_cwd() -> str:
         return f"~/{rel.as_posix()}" if str(rel) != "." else "~"
     except ValueError:
         return str(cwd)
-
-
-def _format_tool_payload(
-    name: str,
-    arguments: dict[str, Any],
-    output: str | None = None,
-    denied: bool = False,
-) -> Text:
-    args_str = json.dumps(arguments, ensure_ascii=False, indent=2)
-    out = Text()
-    out.append(f"{t('tui.tool.name_label')}: ", style="bold #7aa2f7")
-    out.append(f"{name}\n\n")
-    out.append(f"{t('tui.tool.args_label')}:\n", style="bold #7aa2f7")
-    out.append(args_str)
-    if denied:
-        out.append(f"\n\n{t('tool.denied')}", style="bold #f7768e")
-    elif output is not None:
-        pretty_out = output
-        try:
-            parsed = json.loads(output)
-            pretty_out = json.dumps(parsed, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
-        if len(pretty_out) > _MAX_TOOL_OUTPUT_PREVIEW:
-            pretty_out = pretty_out[:_MAX_TOOL_OUTPUT_PREVIEW] + "\n…"
-        out.append(f"\n\n{t('tui.tool.output_label')}:\n", style="bold #9ece6a")
-        out.append(pretty_out)
-    return out
-
-
-def _load_input_history() -> tuple[Path, list[str]]:
-    hist_path = get_workspace_dir() / ".input_history"
-    hist_path.parent.mkdir(parents=True, exist_ok=True)
-    items: list[str] = []
-    if hist_path.is_file():
-        try:
-            for line in hist_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = line.lstrip("+").strip()
-                if stripped and not stripped.startswith("#"):
-                    items.append(stripped)
-        except OSError:
-            pass
-    return hist_path, items[-300:]
-
-
-def _append_input_history(hist_path: Path, text: str) -> None:
-    try:
-        with open(hist_path, "a", encoding="utf-8") as f:
-            f.write(f"+{text}\n")
-    except OSError:
-        pass
-
-
-class ChatComposer(TextArea):
-    """Auto-growing multiline input: Enter submits, Shift+Enter / Ctrl+J inserts a newline."""
-
-    class Submitted(Message):
-        def __init__(self, composer: ChatComposer, value: str) -> None:
-            super().__init__()
-            self.composer = composer
-            self.value = value
-
-        @property
-        def control(self) -> ChatComposer:
-            return self.composer
-
-    def __init__(self, placeholder: str = "", id: str | None = None) -> None:
-        super().__init__(
-            "",
-            soft_wrap=True,
-            tab_behavior="focus",
-            show_line_numbers=False,
-            compact=True,
-            highlight_cursor_line=False,
-            placeholder=placeholder,
-            id=id,
-        )
-
-    def set_text(self, value: str) -> None:
-        self.text = value
-        lines = value.split("\n")
-        self.move_cursor((len(lines) - 1, len(lines[-1])))
-        self.sync_height()
-
-    def sync_height(self) -> None:
-        width = max(20, self.size.width or 70)
-        total_rows = 0
-        for line in self.text.split("\n"):
-            total_rows += max(1, (len(line) + width - 1) // width) if line else 1
-        self.styles.height = max(1, min(6, total_rows))
-
-    async def _on_key(self, event: Key) -> None:
-        if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
-            event.prevent_default()
-            event.stop()
-            self.insert("\n")
-            self.sync_height()
-            return
-        if event.key == "enter":
-            event.prevent_default()
-            event.stop()
-            self.post_message(self.Submitted(self, self.text))
-            return
-        if event.key in ("up", "down", "tab") and hasattr(self.app, "handle_composer_nav"):
-            if self.app.handle_composer_nav(event.key):
-                event.prevent_default()
-                event.stop()
-                return
-        await super()._on_key(event)
-
-    def on_paste(self, event: Paste) -> None:
-        paths = extract_local_paths_from_paste(event.text)
-        if paths and hasattr(self.app, "attach_local_paths"):
-            event.prevent_default()
-            event.stop()
-            self.app.attach_local_paths(paths)
-
-    def on_text_area_changed(self, event: TextArea.Changed) -> None:
-        self.sync_height()
-
-
-class ExportCardWidget(Vertical):
-    """Clickable export card with Open / Save to Downloads / Reveal in Finder buttons."""
-
-    def __init__(self, file_path: Path, row_count: int | None = None) -> None:
-        super().__init__(classes="export-card")
-        self._file_path = file_path
-        self._row_count = row_count
-
-    def compose(self) -> ComposeResult:
-        meta = t("export.row_meta", rows=self._row_count) if self._row_count is not None else ""
-        yield Static(f"[bold cyan]📥 {rich_escape(self._file_path.name)}[/bold cyan][dim]{meta}[/dim]")
-        with Horizontal(classes="export-actions"):
-            yield Button(t("tui.btn.open"), id="exp-open", variant="primary")
-            yield Button(t("tui.btn.downloads"), id="exp-dl", variant="default")
-            yield Button(t("tui.btn.finder"), id="exp-finder", variant="default")
-
-    @on(Button.Pressed)
-    def _on_action(self, event: Button.Pressed) -> None:
-        if event.button.id == "exp-open":
-            open_local_file(self._file_path)
-            self.app.notify(t("cmd.open.opened", name=self._file_path.name))
-        elif event.button.id == "exp-dl":
-            dest = copy_to_downloads(self._file_path)
-            self.app.notify(t("cmd.open.saved_dl", name=dest.name))
-        elif event.button.id == "exp-finder":
-            reveal_local_file(self._file_path)
-            self.app.notify(t("cmd.open.revealed", name=self._file_path.name))
 
 
 class LaiTuiApp(App[None]):
@@ -238,19 +83,21 @@ class LaiTuiApp(App[None]):
         preload_files: list[str] | None = None,
         auto_connect: bool = True,
         continue_session: bool = False,
+        check_updates: bool = True,
     ) -> None:
         super().__init__()
         self.session = session
         self._preload_files = preload_files or []
         self._auto_connect = auto_connect
         self._continue_session = continue_session
+        self._check_updates = check_updates
         self._conn_state: str = "connecting" if auto_connect else "idle"
         self._unmounted = False
         self.ui_thread_id: int = threading.get_ident()
         self.ui_adapter = TextualUIAdapter(self)
         self.engine = AgentEngine(session=self.session, ui=self.ui_adapter)
         self._busy = False
-        self._hist_path, self._history = _load_input_history()
+        self._hist_path, self._history = load_input_history()
         self._hist_idx: int | None = None
         self._suggest_cmds: list[str] = []
         self._suppress_next_suggest = False
@@ -299,9 +146,33 @@ class LaiTuiApp(App[None]):
         self.call_after_refresh(self._focus_input)
         if self._auto_connect:
             self._start_startup_probe()
+            if self._check_updates:
+                self._start_update_check()
+
+    def _start_update_check(self) -> None:
+        """Silently check for newer versions in a background daemon thread using `check_for_updates`."""
+        def _check() -> None:
+            try:
+                res = check_for_updates()
+            except Exception:
+                return
+            if self._unmounted or res.get("status") != "update_available":
+                return
+            hint = t(
+                "app.update_available_hint",
+                old=res.get("version", ""),
+                new=res.get("remote_version", ""),
+                count=len(res.get("commits", [])),
+            )
+            try:
+                self.call_from_thread(self.append_status_line, hint, "event-info")
+            except Exception:
+                pass
+
+        threading.Thread(target=_check, daemon=True, name="lai-update-check").start()
 
     def _start_startup_probe(self) -> None:
-        """Pre-connect the persistent Colab SSH pipe in a background daemon thread."""
+        """Pre-connect the active inference backend in a background daemon thread."""
         def _probe() -> None:
             pipe = self.session.get_pipe()
             try:
@@ -311,7 +182,7 @@ class LaiTuiApp(App[None]):
                 self._conn_state = "connected"
                 self.call_from_thread(self.refresh_status_bar)
             except Exception as exc:
-                if self._unmounted or pipe._closed_intentionally:
+                if self._unmounted or pipe.is_closed:
                     return
                 self._conn_state = "offline"
                 first_line = next((ln.strip() for ln in str(exc).splitlines() if ln.strip()), str(exc))
@@ -320,10 +191,7 @@ class LaiTuiApp(App[None]):
 
                 def _notify_offline() -> None:
                     self.refresh_status_bar()
-                    self.append_status_line(
-                        t("app.colab_offline_hint", err=first_line),
-                        "event-err",
-                    )
+                    self.append_status_line(pipe.offline_hint(first_line), "event-warn")
 
                 try:
                     self.call_from_thread(_notify_offline)
@@ -359,15 +227,16 @@ class LaiTuiApp(App[None]):
 
     def _welcome_hero_info(self) -> str:
         pipe = self.session.remote_pipe
-        remote_gpu = (pipe.remote_gpu if pipe is not None else "") if self._conn_state == "connected" else ""
-        session_tag = (
-            f"Colab ({self.session.session} · {remote_gpu})"
-            if remote_gpu
-            else f"Colab ({self.session.session})"
-        )
-        if self._conn_state == "connected":
-            remote_model = pipe.remote_model if pipe is not None else ""
-            model_line = _short_model_name(remote_model) if remote_model else t("hero.model_offline")
+        connected = self._conn_state == "connected"
+        if pipe is not None:
+            session_tag = pipe.display_label(connected=connected)
+            model_display = pipe.display_model(connected=True) if connected else ""
+        else:
+            session_tag = self.session.active_backend_short_name
+            model_display = ""
+
+        if connected:
+            model_line = model_display or t("hero.model_offline")
         elif self._conn_state == "connecting":
             model_line = t("hero.model_pending")
         else:
@@ -461,7 +330,7 @@ class LaiTuiApp(App[None]):
         if pipe is not None and pipe.is_alive():
             self._conn_state = "connected"
         elif self._conn_state == "connected" or (
-            self._conn_state == "connecting" and pipe is not None and pipe._closed_intentionally
+            self._conn_state == "connecting" and pipe is not None and pipe.is_closed
         ):
             self._conn_state = "offline"
 
@@ -470,7 +339,7 @@ class LaiTuiApp(App[None]):
 
         think_part = t("app.toolbar_on") if self.session.think else t("app.toolbar_off")
         chars = self.session.total_chars()
-        ctx_budget = max(12000, int(auto_compact_threshold(config.CTX_SIZE) / 0.75))
+        ctx_budget = context_budget_chars(self.session.effective_ctx_size())
         ratio = min(1.0, max(0.0, chars / ctx_budget))
         pct = int(round(ratio * 100))
         bar_width = 6
@@ -489,15 +358,16 @@ class LaiTuiApp(App[None]):
             think=think_part,
         ).lstrip()
 
+        backend_name = self.session.active_backend_short_name
         bar = Text(" ")
         if self._conn_state == "connected":
-            bar.append(t("app.conn_connected"), style="#9ece6a")
+            bar.append(t("app.conn_connected", name=backend_name), style="#9ece6a")
             bar.append(" · ")
         elif self._conn_state == "connecting":
-            bar.append(t("app.conn_connecting"), style="#e0af68")
+            bar.append(t("app.conn_connecting", name=backend_name), style="#e0af68")
             bar.append(" · ")
         elif self._conn_state == "offline":
-            bar.append(t("app.conn_offline"), style="#f7768e")
+            bar.append(t("app.conn_offline", name=backend_name), style="#f7768e")
             bar.append(" · ")
         bar.append(f"{gauge} {pct}%", style=gauge_style)
         bar.append(" · ")
@@ -589,7 +459,7 @@ class LaiTuiApp(App[None]):
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         frame = _SPINNER_FRAMES[self._spinner_idx]
         display_label = label or name
-        body = Static(_format_tool_payload(name, arguments), classes="tool-body")
+        body = Static(format_tool_payload(name, arguments), classes="tool-body")
         box = Collapsible(
             body,
             title=f"{frame} {t('tui.tool.running', name=display_label)}",
@@ -631,18 +501,23 @@ class LaiTuiApp(App[None]):
         if approved:
             box.add_class("-done")
             box.title = t("tui.tool.done_title", name=label, chars=len(output))
-            body.update(_format_tool_payload(name, active["arguments"], output=output))
+            body.update(format_tool_payload(name, active["arguments"], output=output))
         else:
             box.add_class("-denied")
             box.title = t("tui.tool.denied_title", name=label)
-            body.update(_format_tool_payload(name, active["arguments"], denied=True))
+            body.update(format_tool_payload(name, active["arguments"], denied=True))
         self._scroll_if_near_bottom()
 
     def append_panel_card(
         self, title: str, body: str, markdown: bool = False, markup: bool = False
     ) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        body_widget: Markdown | Static = Markdown(body) if markdown else Static(body, markup=markup)
+        if markdown:
+            body_widget: Markdown | Static = Markdown(body)
+        elif markup:
+            body_widget = Static(body, markup=True)
+        else:
+            body_widget = Static(render_panel_body(body))
         card = Vertical(Static(title, classes="panel-title"), body_widget, classes="panel-card")
         scroll.mount(card)
         self._scroll_if_near_bottom(force=True)
@@ -685,8 +560,8 @@ class LaiTuiApp(App[None]):
             role = msg.get("role")
             content = str(msg.get("content", "")).strip()
             if role == "user":
-                if content.startswith("[Conversation Summary]"):
-                    summary_body = content[len("[Conversation Summary]") :].strip()
+                if content.startswith(SUMMARY_MARKER):
+                    summary_body = content[len(SUMMARY_MARKER) :].strip()
                     self.append_panel_card(t("compact.panel_title"), summary_body, markdown=True)
                     skip_next_ack = True
                 elif content:
@@ -820,7 +695,7 @@ class LaiTuiApp(App[None]):
 
     def action_handle_ctrl_c(self) -> None:
         if self._busy:
-            self.session.close()
+            self.session.abort_active_stream()
             self.append_status_line(f"⚠ {t('engine.interrupted')}", "event-warn")
             return
         inp = self.query_one("#chat-input", ChatComposer)
@@ -978,7 +853,7 @@ class LaiTuiApp(App[None]):
         if text:
             self._history.append(text)
             self._hist_idx = None
-            _append_input_history(self._hist_path, text)
+            append_input_history(self._hist_path, text)
         self._handle_submission(text)
 
     @work(thread=True, exclusive=True)
@@ -1040,6 +915,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("-c", "--continue", dest="continue_session", action="store_true", help=t("cli.arg.continue"))
     p.add_argument("--lang", default=None, help=t("cli.arg.lang"))
     p.add_argument("--name", default="", help=t("cli.arg.name"))
+    p.add_argument("--model", default="", help=t("cli.arg.model"))
     p.add_argument("-V", "--version", action="version", version=f"LAI v{__version__}")
     return p.parse_args()
 
@@ -1057,6 +933,7 @@ def run_tui() -> None:
         max_tokens=args.max_tokens,
         assistant_name_override=args.name,
         think=not args.no_think,
+        model_profile=args.model,
     )
     app = LaiTuiApp(
         session=session,

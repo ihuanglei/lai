@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import config
 from core.compact import (
     auto_compact_threshold,
     compact_session,
@@ -142,19 +141,20 @@ class CompactionHook(LoopHook):
         )
 
     def on_pre_step(self, ctx: TurnContext) -> None:
+        ctx_size = ctx.session.effective_ctx_size()
         chars_before = ctx.session.total_chars()
-        if chars_before >= auto_compact_threshold(config.CTX_SIZE):
+        if chars_before >= auto_compact_threshold(ctx_size):
             compact_res = compact_session(ctx.session, ctx.ui, manual=False)
             if compact_res.compacted:
                 self._emit_compact_divider(ctx, compact_res)
 
         if not self._warned_this_turn:
             chars = ctx.session.total_chars()
-            warn_threshold = max(12000, int(config.CTX_SIZE * 2.2))
+            warn_threshold = max(12000, int(ctx_size * 2.2))
             if chars > warn_threshold:
                 self._warned_this_turn = True
                 ctx.ui.on_event(
-                    WarningEvent(t("engine.ctx_warning", chars=chars, ctx_size=config.CTX_SIZE))
+                    WarningEvent(t("engine.ctx_warning", chars=chars, ctx_size=ctx_size))
                 )
 
     def on_request_error(self, ctx: TurnContext, error: str, attempt: int) -> bool:

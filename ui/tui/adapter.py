@@ -15,6 +15,7 @@ from core.events import (
     ExportReadyEvent,
     InfoEvent,
     LanguageChangedEvent,
+    ModelChangedEvent,
     PanelEvent,
     SessionResumedEvent,
     ThinkingEvent,
@@ -96,6 +97,8 @@ class TextualUIAdapter(UIAdapter):
             self._call_ui(self._app.refresh_attachment_bar)
         elif isinstance(event, SessionResumedEvent):
             self._call_ui(self._app.replay_session_messages)
+        elif isinstance(event, ModelChangedEvent):
+            self._call_ui(self._app.refresh_status_bar)
 
     def run_with_progress(self, label: str, fn: Callable[[], T]) -> T:
         token = self._call_ui(self._app.push_progress, label, track_elapsed=True)

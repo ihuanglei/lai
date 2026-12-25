@@ -14,45 +14,59 @@ from pathlib import Path
 from typing import Any
 
 from core.events import InfoEvent, PanelEvent, WarningEvent
+from core.i18n import t
+from core.secrets import SECRETS_FILE as CORE_SECRETS_FILE, get_secrets_path, read_secrets, update_secrets
 from core.skills import get_active_ui
-from core.workspace import PROJECT_ROOT
 
-SECRETS_FILE = PROJECT_ROOT / ".secrets.json"
-
-
-def _load_raw() -> dict[str, dict[str, Any]]:
-    if not SECRETS_FILE.is_file():
-        return {}
-    try:
-        data = json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+SECRETS_FILE = CORE_SECRETS_FILE
+_NON_CRED_KEYS = frozenset({"models"})
 
 
-def _save_raw(data: dict[str, dict[str, Any]]) -> None:
-    SECRETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(SECRETS_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-    finally:
-        try:
-            os.chmod(SECRETS_FILE, 0o600)
-        except OSError:
-            pass
+def _mask_secret_value(raw: str) -> str:
+    val = (raw or "").strip()
+    if len(val) <= 8:
+        return "***" if val else ""
+    return f"{val[:5]}...{val[-4:]}"
+
+
+def _secrets_path() -> Path:
+    if SECRETS_FILE != CORE_SECRETS_FILE:
+        return SECRETS_FILE
+    return get_secrets_path()
+
+
+def _is_user_credential(alias: str, item: Any) -> bool:
+    if alias in _NON_CRED_KEYS or not isinstance(item, dict):
+        return False
+    ctype = str(item.get("type", "")).strip().lower()
+    if ctype.startswith("connector:"):
+        return False
+    return bool(item.get("url") or ctype)
+
+
+def _load_raw() -> dict[str, Any]:
+    return read_secrets(path=_secrets_path())
 
 
 def _mask_entry(alias: str, item: dict[str, Any]) -> dict[str, Any]:
     url = str(item.get("url", ""))
     parsed = urllib.parse.urlparse(url) if url else None
+    ctype = str(item.get("type", parsed.scheme if parsed else "unknown"))
     info: dict[str, Any] = {
         "alias": alias,
-        "type": str(item.get("type", parsed.scheme if parsed else "unknown")),
+        "type": ctype,
         "note": str(item.get("note", "")),
     }
-    if parsed:
+    if ctype.startswith("connector:"):
+        cfg = item.get("config") if isinstance(item.get("config"), dict) else {}
+        app_id = str(cfg.get("app_id") or cfg.get("bot_id") or cfg.get("client_id") or "").strip()
+        if app_id:
+            info["target"] = _mask_secret_value(app_id)
+        else:
+            info["target"] = f"{len(cfg)} fields"
+        return info
+
+    if parsed and url:
         if parsed.scheme in ("sqlite", "sqlite3"):
             info["target"] = urllib.parse.unquote(parsed.path or "")
         else:
@@ -70,28 +84,34 @@ def save_secret(alias: str, conn_type: str, url: str, note: str = "") -> dict[st
     clean_alias = alias.strip()
     if not clean_alias:
         raise ValueError("别名不能为空")
-    data = _load_raw()
-    data[clean_alias] = {
-        "type": conn_type.strip().lower(),
-        "url": url.strip(),
-        "note": note.strip(),
-    }
-    _save_raw(data)
-    return _mask_entry(clean_alias, data[clean_alias])
+
+    def _mutate(data: dict[str, Any]) -> dict[str, Any]:
+        entry = {
+            "type": conn_type.strip().lower(),
+            "url": url.strip(),
+            "note": note.strip(),
+        }
+        data[clean_alias] = entry
+        return _mask_entry(clean_alias, entry)
+
+    masked, _ = update_secrets(_mutate, path=_secrets_path())
+    return masked
 
 
 def delete_secret(alias: str) -> bool:
-    data = _load_raw()
-    if alias not in data:
-        return False
-    del data[alias]
-    _save_raw(data)
-    return True
+    def _mutate(data: dict[str, Any]) -> bool:
+        if alias not in data or not _is_user_credential(alias, data.get(alias)):
+            return False
+        del data[alias]
+        return True
+
+    deleted, _ = update_secrets(_mutate, path=_secrets_path())
+    return deleted
 
 
 def get_secret_url(alias: str) -> str | None:
     item = _load_raw().get(alias.strip())
-    if not item:
+    if not isinstance(item, dict):
         return None
     return str(item.get("url", "")).strip() or None
 
@@ -101,13 +121,38 @@ def list_db_aliases() -> list[str]:
     return sorted(
         k
         for k, v in data.items()
-        if str(v.get("type", "")).lower() in ("sqlite", "sqlite3", "mysql", "postgres", "postgresql")
+        if _is_user_credential(k, v)
+        and str(v.get("type", "")).lower() in ("sqlite", "sqlite3", "mysql", "postgres", "postgresql")
     )
 
 
 def cred_list() -> dict[str, Any]:
     data = _load_raw()
-    items = [_mask_entry(k, v) for k, v in sorted(data.items())]
+    items: list[dict[str, Any]] = []
+    for k, v in sorted(data.items()):
+        if not isinstance(v, dict):
+            continue
+        if k == "models":
+            keys = v.get("keys") if isinstance(v.get("keys"), dict) else {}
+            active = str(v.get("active") or "").strip().lower()
+            for provider, api_key in sorted(keys.items()):
+                masked = _mask_secret_value(str(api_key or ""))
+                if not masked:
+                    continue
+                is_active = active == provider or active.startswith(f"{provider}/")
+                items.append(
+                    {
+                        "alias": f"model:{provider}",
+                        "type": "model",
+                        "target": masked,
+                        "note": active if is_active else "",
+                    }
+                )
+            continue
+        ctype = str(v.get("type", "")).strip().lower()
+        if ctype.startswith("connector:") or _is_user_credential(k, v):
+            items.append(_mask_entry(k, v))
+
     return {
         "count": len(items),
         "connections": items,
@@ -212,25 +257,25 @@ def cmd_cred(session: Any, ui: Any, arg: str) -> None:
     if sub in ("list", "ls"):
         conns = cred_list().get("connections", [])
         if not conns:
-            ui.on_event(InfoEvent("当前尚未保存任何本地连接凭证。输入 `/cred add <别名>` 安全添加（密码绝不上传）。"))
+            ui.on_event(InfoEvent(t("cmd.cred.empty")))
             return
         lines = []
         for item in conns:
             detail = item.get("target") or f"{item.get('host', '')}:{item.get('port', '')}/{item.get('database', '')}"
             note = f" — {item['note']}" if item.get("note") else ""
             lines.append(f"• {item['alias']}  [{item['type']}]  {detail}{note}")
-        ui.on_event(PanelEvent(title="[bold cyan]🔐 本地已保存连接别名（密码已隐藏）[/bold cyan]", body="\n".join(lines)))
+        ui.on_event(PanelEvent(title=t("cmd.cred.panel_title"), body="\n".join(lines)))
         return
 
     if sub in ("del", "rm", "delete"):
         if len(parts) < 2:
-            ui.on_event(WarningEvent("用法: /cred del <别名>"))
+            ui.on_event(WarningEvent(t("cmd.cred.del_usage")))
             return
         alias = parts[1].strip()
         if delete_secret(alias):
-            ui.on_event(InfoEvent(f"✓ 已从本地凭证库删除别名 `{alias}`。"))
+            ui.on_event(InfoEvent(t("cmd.cred.deleted", alias=alias)))
         else:
-            ui.on_event(WarningEvent(f"未找到别名 `{alias}`。"))
+            ui.on_event(WarningEvent(t("cmd.cred.not_found", alias=alias)))
         return
 
     if sub == "add":
@@ -238,12 +283,12 @@ def cmd_cred(session: Any, ui: Any, arg: str) -> None:
         res = _prompt_and_save_credential(ui, alias=alias)
         if res.get("status") == "saved":
             saved = res["connection"]
-            ui.on_event(InfoEvent(f"之后直接让助手查询 `{saved['alias']}` 即可自动复用该连接！"))
+            ui.on_event(InfoEvent(t("cmd.cred.saved_hint", alias=saved["alias"])))
         elif res.get("reason"):
             ui.on_event(InfoEvent(res["reason"]))
         return
 
-    ui.on_event(WarningEvent("用法: /cred [list | add <别名> | del <别名>]"))
+    ui.on_event(WarningEvent(t("cmd.cred.usage")))
 
 
 COMMANDS = {

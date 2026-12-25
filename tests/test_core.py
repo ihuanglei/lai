@@ -37,14 +37,20 @@ class CoreTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self._old_root = os.environ.get("LAI_FILES_ROOT")
+        self._old_secrets = os.environ.get("LAI_SECRETS_FILE")
         os.environ["LAI_FILES_ROOT"] = self._tmp.name
         self.tmp_path = Path(self._tmp.name)
+        os.environ["LAI_SECRETS_FILE"] = str(self.tmp_path / ".secrets.json")
 
     def tearDown(self) -> None:
         if self._old_root is None:
             os.environ.pop("LAI_FILES_ROOT", None)
         else:
             os.environ["LAI_FILES_ROOT"] = self._old_root
+        if self._old_secrets is None:
+            os.environ.pop("LAI_SECRETS_FILE", None)
+        else:
+            os.environ["LAI_SECRETS_FILE"] = self._old_secrets
         self._tmp.cleanup()
 
     def test_zero_skill_isolation(self) -> None:
@@ -982,6 +988,157 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(order, ["start:A", "end:A", "start:B", "end:B"])
         result_events = [e for e in ui.events if isinstance(e, ToolResultEvent)]
         self.assertEqual(len(result_events), 2)
+
+    def test_backends_store_openai_sse_and_model_command_hot_swap(self) -> None:
+        from unittest.mock import patch
+
+        from core.backends import (
+            DEFAULT_MODEL_NAME,
+            OpenAICompatBackend,
+            create_backend,
+            get_active_model_name,
+            is_model_configured,
+            remove_api_key,
+            save_api_key,
+        )
+        from core.backends.openai_compat import _convert_messages_to_openai
+
+        secrets_file = self.tmp_path / ".secrets.json"
+        old_sec = os.environ.get("LAI_SECRETS_FILE")
+        old_prof = os.environ.get("LAI_MODEL_PROFILE")
+        os.environ["LAI_SECRETS_FILE"] = str(secrets_file)
+        os.environ.pop("LAI_MODEL_PROFILE", None)
+        try:
+            # 1. Key store CRUD & single-source-of-truth ModelSpec
+            self.assertEqual(get_active_model_name(), DEFAULT_MODEL_NAME)
+            self.assertTrue(is_model_configured("colab"))
+            self.assertFalse(is_model_configured("deepseek"))
+            saved = save_api_key("deepseek", "sk-test-1234567890", activate=True)
+            self.assertEqual(saved.base_url, "https://api.deepseek.com/v1")
+            self.assertEqual(get_active_model_name(), "deepseek/deepseek-flash")
+            self.assertTrue(is_model_configured("deepseek"))
+
+            # Verify .secrets.json stores only active + keys (no duplicated metadata)
+            raw_sec = json.loads(secrets_file.read_text(encoding="utf-8"))
+            self.assertEqual(raw_sec["models"]["active"], "deepseek/deepseek-flash")
+            self.assertEqual(raw_sec["models"]["keys"]["deepseek"], "sk-test-1234567890")
+            self.assertNotIn("profiles", raw_sec["models"])
+
+            backend = create_backend("deepseek/deepseek-v4-pro")
+            self.assertIsInstance(backend, OpenAICompatBackend)
+            self.assertEqual(backend.remote_model, "deepseek-v4-pro")
+            self.assertEqual(backend.ctx_size, 131072)
+            self.assertEqual(backend.display_label(connected=True), "DeepSeek (deepseek)")
+            self.assertEqual(backend.short_name, "deepseek-v4-pro")
+
+            # 2. Message conversion (images + tool_calls + tool_call_id linkage)
+            oai_msgs = _convert_messages_to_openai(
+                [
+                    {"role": "user", "content": "check", "images": ["AAAA"]},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"function": {"name": "get_time", "arguments": {"tz": "UTC"}}}],
+                    },
+                    {"role": "tool", "tool_name": "get_time", "content": '{"ok": true}'},
+                ]
+            )
+            self.assertIsInstance(oai_msgs[0]["content"], list)
+            call_id = oai_msgs[1]["tool_calls"][0]["id"]
+            self.assertEqual(oai_msgs[2]["tool_call_id"], call_id)
+
+            # 3. SSE streaming parser: reasoning_content + content + chunked tool_calls
+            sse_lines = [
+                b'data: {"choices":[{"delta":{"reasoning_content":"step1 "}}]}\n',
+                b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n',
+                b'data: {"choices":[{"delta":{"content":"world"}}]}\n',
+                b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"echo","arguments":"{\\"x\\":"}}]}}]}\n',
+                b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"42}"}}]}}]}\n',
+                b"data: [DONE]\n",
+            ]
+
+            class FakeResp:
+                def __iter__(self):
+                    return iter(sse_lines)
+
+                def close(self) -> None:
+                    pass
+
+            with patch("urllib.request.urlopen", return_value=FakeResp()):
+                events = list(backend.stream_chat({"messages": [{"role": "user", "content": "hi"}]}))
+
+            self.assertIn({"type": "thinking", "text": "step1 "}, events)
+            content_text = "".join(e["text"] for e in events if e.get("type") == "content")
+            self.assertEqual(content_text, "Hello world")
+            tool_ev = next(e for e in events if e.get("type") == "tool_calls")
+            self.assertEqual(tool_ev["calls"][0]["function"]["name"], "echo")
+            self.assertEqual(tool_ev["calls"][0]["function"]["arguments"], {"x": 42})
+            self.assertEqual(events[-1]["type"], "done")
+
+            # 4. `/model list`, `/model config`, dynamic ctx_size, and `/model remove`
+            empty = self.tmp_path / "empty_skills"
+            empty.mkdir()
+            session = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
+            ui = HeadlessUIAdapter()
+            self.assertEqual(session.active_model_profile, "deepseek/deepseek-flash")
+            session.get_pipe()
+            self.assertEqual(session.effective_ctx_size(), 131072)
+
+            # `/model` (no args) refreshes live models into PanelEvent (no modal),
+            # and `/model <id>` switches directly (same inline completion style as `/lang`)
+            class FakeModelsResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self, n: int = -1) -> bytes:
+                    return b'{"data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"},{"id":"deepseek-v4-pro-0813"}]}'
+
+            from core.events import ModelChangedEvent
+
+            with patch("urllib.request.urlopen", return_value=FakeModelsResp()):
+                handled, _ = commands.dispatch(session, ui, "/model")
+                self.assertTrue(handled)
+                comps = [c for c, _ in commands.complete("/model ", session.registry)]
+                self.assertIn("/model deepseek/deepseek-v4-pro-0813", comps)
+
+                handled, _ = commands.dispatch(session, ui, "/model deepseek/deepseek-v4-pro-0813")
+            self.assertTrue(handled)
+            self.assertEqual(session.active_model_profile, "deepseek/deepseek-v4-pro-0813")
+            self.assertEqual(session.get_pipe().remote_model, "deepseek-v4-pro-0813")
+            self.assertTrue(session.get_pipe().is_alive())
+            self.assertTrue(any(isinstance(e, ModelChangedEvent) for e in ui.events))
+
+            # `/usage` on non-Colab backend must not invoke `colab usage`
+            with patch("subprocess.run", side_effect=AssertionError("should not run colab usage")):
+                handled, _ = commands.dispatch(session, ui, "/usage")
+            self.assertTrue(handled)
+
+            # `cred_list()` exposes model API keys as masked entries (never raw secrets)
+            from skills.credentials.scripts.cred_store import cred_list
+
+            creds = cred_list()
+            self.assertEqual(creds["count"], 1)
+            self.assertEqual(creds["connections"][0]["alias"], "model:deepseek")
+            self.assertEqual(creds["connections"][0]["type"], "model")
+            self.assertEqual(creds["connections"][0]["target"], "sk-te...7890")
+            self.assertNotIn("sk-test-1234567890", json.dumps(creds))
+
+            handled, _ = commands.dispatch(session, ui, "/model remove deepseek")
+            self.assertTrue(handled)
+            self.assertEqual(session.active_model_profile, DEFAULT_MODEL_NAME)
+            self.assertFalse(remove_api_key("deepseek"))
+        finally:
+            if old_sec is None:
+                os.environ.pop("LAI_SECRETS_FILE", None)
+            else:
+                os.environ["LAI_SECRETS_FILE"] = old_sec
+            if old_prof is None:
+                os.environ.pop("LAI_MODEL_PROFILE", None)
+            else:
+                os.environ["LAI_MODEL_PROFILE"] = old_prof
 
 
 if __name__ == "__main__":

@@ -63,6 +63,41 @@ def _log_file(session: str) -> Path:
     return d / f"pipe_{safe}.log"
 
 
+def _services_state_file(session: str) -> Path:
+    safe = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in (session or "lai"))
+    d = get_workspace_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"daemon_services_{safe}.json"
+
+
+def read_desired_services(session: str) -> dict[str, dict[str, Any]]:
+    """Return persisted desired daemon connector services `{svc_name: options}`."""
+    path = _services_state_file(session)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                str(k): (v if isinstance(v, dict) else {})
+                for k, v in data.items()
+                if str(k).startswith("connector:")
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _write_desired_services(session: str, services: dict[str, dict[str, Any]]) -> None:
+    try:
+        path = _services_state_file(session)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(services, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def read_daemon_info(session: str) -> dict[str, Any] | None:
     """Read local pipe daemon connection metadata (`pid`, `port`, `token`) if present."""
     path = _state_file(session)
@@ -325,6 +360,7 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         token: str | None = None,
         pipe: Any | None = None,
         start_scheduler: bool = True,
+        restore_services: bool = False,
     ) -> None:
         from core.pipe import PersistentColabPipe
 
@@ -352,6 +388,19 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
         super().__init__(("127.0.0.1", port), _PipeRequestHandler)
         self.bound_port = int(self.server_address[1])
+        if restore_services:
+            threading.Thread(
+                target=self._restore_desired_services,
+                daemon=True,
+                name="lai-svc-restore",
+            ).start()
+
+    def _restore_desired_services(self) -> None:
+        for svc_name, opts in read_desired_services(self.session_name).items():
+            try:
+                self.start_service(svc_name, opts, persist=False)
+            except Exception:
+                pass
 
     def _send_via_connector_plugin(self, platform: str, text: str, target: str) -> dict[str, Any]:
         """Dynamically dispatch outbound messages through the optional connectors plugin layer."""
@@ -374,9 +423,9 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
                     remote_dir=str(opts.get("remote_dir") or self.remote_dir),
                     think=bool(opts.get("think", True)),
                 )
-                # Share the in-process locked Colab pipe proxy (thread-safe, never closes shared SSH)
-                if hasattr(conn, "bridge"):
-                    conn.bridge._shared_pipe = self._locked_pipe
+                # Provide the in-process locked Colab pipe proxy only when the active model uses the local daemon
+                if hasattr(conn, "bridge") and hasattr(conn.bridge, "set_local_daemon_pipe_provider"):
+                    conn.bridge.set_local_daemon_pipe_provider(lambda: self._locked_pipe)
                 return conn
 
             svc = _ManagedConnectorService(key, _factory, log_buf=buf)
@@ -409,7 +458,13 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             pass
         return items
 
-    def start_service(self, name: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    def start_service(
+        self,
+        name: str,
+        options: dict[str, Any] | None = None,
+        *,
+        persist: bool = True,
+    ) -> dict[str, Any]:
         opts = options or {}
         if name == "scheduler":
             started = self.scheduler.start()
@@ -417,10 +472,15 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         if name.startswith("connector:"):
             platform = name.split(":", 1)[1].strip().lower()
             svc = self._get_or_create_connector_service(platform)
-            return svc.start(opts)
+            res = svc.start(opts)
+            if persist and res.get("status") in ("started", "already_running"):
+                desired = read_desired_services(self.session_name)
+                desired[name] = dict(opts)
+                _write_desired_services(self.session_name, desired)
+            return res
         return {"status": "unknown", "error": f"Unknown service: {name}"}
 
-    def stop_service(self, name: str) -> dict[str, Any]:
+    def stop_service(self, name: str, *, persist: bool = True) -> dict[str, Any]:
         if name == "scheduler":
             stopped = self.scheduler.stop()
             return {"status": "stopped" if stopped else "not_running", "name": "scheduler"}
@@ -429,6 +489,11 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
                 self.pipe.close()
             return {"status": "stopped", "name": "pipe"}
         if name.startswith("connector:"):
+            if persist:
+                desired = read_desired_services(self.session_name)
+                if name in desired:
+                    desired.pop(name, None)
+                    _write_desired_services(self.session_name, desired)
             with self.services_lock:
                 svc = self._connector_services.get(name)
             if svc is None:
@@ -723,7 +788,7 @@ def stop_pipe_daemon(session: str) -> bool:
 
 
 def _serve_forever(session: str, remote_dir: str) -> int:
-    server = PipeDaemonServer(session=session, remote_dir=remote_dir)
+    server = PipeDaemonServer(session=session, remote_dir=remote_dir, restore_services=True)
     pid = os.getpid()
     _write_daemon_info(
         session,
