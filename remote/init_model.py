@@ -142,22 +142,22 @@ def pull_and_warmup(model: str, host: str, port: int, ctx_size: int) -> None:
         raise last_err
     log(f"模型拉取完成（耗时 {time.time() - t0:.1f}s）")
 
-    # Warm up and load model weights into GPU VRAM
+    # Warm up and load model weights into GPU VRAM (empty prompt loads weights without generation)
     log("正在预热加载模型到 GPU 显存...")
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": "hi"}],
+        "prompt": "",
         "stream": False,
-        "think": False,
-        "options": {"num_ctx": ctx_size, "num_predict": 1},
+        "keep_alive": "30m",
+        "options": {"num_ctx": ctx_size},
     }
     req = urllib.request.Request(
-        url=f"{base_url}/api/chat",
+        url=f"{base_url}/api/generate",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with urllib.request.urlopen(req, timeout=300) as resp:
         resp.read()
 
     config.ACTIVE_MODEL_FILE.write_text(model, encoding="utf-8")

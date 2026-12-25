@@ -161,9 +161,8 @@ class SkillsTest(unittest.TestCase):
         assert weather_skill is not None
         self.assertEqual(weather_skill.title, "天气查询")
 
-        # Load skill and verify tool registration, confirm=false, and display label
-        load_out = json.loads(reg.execute("load_skill", {"skill_name": "weather"}))
-        self.assertEqual(load_out["status"], "activated")
+        # `weather` is eager: true -> tool is pre-activated immediately with confirm=false
+        self.assertTrue(weather_skill.activated)
         tool_spec = reg.get_tool("get_weather")
         self.assertIsNotNone(tool_spec)
         assert tool_spec is not None
@@ -293,7 +292,8 @@ class SkillsTest(unittest.TestCase):
         self.assertIsNotNone(todo_skill)
         assert todo_skill is not None
         self.assertEqual(todo_skill.title, "本地待办")
-        self.assertEqual(json.loads(reg.execute("load_skill", {"skill_name": "todo"}))["status"], "activated")
+        self.assertTrue(todo_skill.activated)
+        self.assertIsNotNone(reg.get_tool("todo_add"))
 
         r1 = todo_tools.todo_add("提交周报", due="2026-12-26", priority="P1", tags="work")
         r2 = todo_tools.todo_add("买咖啡豆 #life", priority="P3")
@@ -331,10 +331,8 @@ class SkillsTest(unittest.TestCase):
         self.assertIsNotNone(sk)
         assert sk is not None
         self.assertEqual(sk.title, "定时提醒与任务调度")
-        self.assertEqual(
-            json.loads(reg.execute("load_skill", {"skill_name": "scheduler"}))["status"],
-            "activated",
-        )
+        self.assertTrue(sk.activated)
+        self.assertIsNotNone(reg.get_tool("schedule_add"))
 
         with patch.object(scheduler_tools, "daemon_rpc", return_value={"status": "started"}):
             added = scheduler_tools.schedule_add(

@@ -5,6 +5,7 @@ description: 通过已配置的聊天连接器（如飞书）主动发送 Markdo
 entry: scripts/connect_tools.py
 enabled: true
 confirm: true
+eager: true
 ---
 
 # 聊天消息与文件发送技能（connect）

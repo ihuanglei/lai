@@ -581,9 +581,19 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         self.assertIn("对接银行", sent[1][1])
 
-        # Verify task removal
+        # Verify task removal & bounded dynamic sleep calculation
         self.assertIsNotNone(remove_schedule(t1["id"]))
         self.assertEqual([it["id"] for it in list_schedules()], [t2["id"]])
+
+        from core.scheduler import seconds_until_next_due
+
+        # 7 seconds before 09:00 -> sleeps ~7s (not fixed 30s)
+        t_near = add_schedule(kind="once", when="2026-12-25 09:00", message="准点")
+        sleep_near = seconds_until_next_due([t_near], datetime.datetime(2026, 12, 25, 8, 59, 53), max_sleep=30.0)
+        self.assertAlmostEqual(sleep_near, 7.0, delta=0.1)
+        # Far away -> capped at max_sleep (30s)
+        sleep_far = seconds_until_next_due([t_near], datetime.datetime(2026, 12, 25, 8, 0, 0), max_sleep=30.0)
+        self.assertEqual(sleep_far, 30.0)
 
     def test_locked_pipe_proxy_and_service_restart_after_stop(self) -> None:
         import collections

@@ -5,6 +5,7 @@ description: 查询国内外城市的实时天气与未来 1~7 天天气预报�
 entry: scripts/weather_tools.py
 enabled: true
 confirm: false
+eager: true
 ---
 
 # 天气查询技能（weather）

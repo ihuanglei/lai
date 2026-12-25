@@ -5,6 +5,7 @@ description: 在全局 ~/.lai/schedules.json 中创建与管理一次性提醒�
 entry: scripts/scheduler_tools.py
 enabled: true
 confirm: false
+eager: true
 ---
 
 # 定时提醒与任务调度技能（scheduler）

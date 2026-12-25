@@ -7,12 +7,14 @@ Supports one-shot (`once`) and recurring (`daily`, `weekdays`) tasks with two ac
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import datetime
 import json
 import os
 import threading
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +22,27 @@ from core.workspace import get_global_dir
 
 VALID_KINDS = ("once", "daily", "weekdays")
 VALID_ACTIONS = ("notify", "agent")
-DEFAULT_POLL_INTERVAL_SEC = 20.0
+DEFAULT_POLL_INTERVAL_SEC = 30.0
+_FILE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _schedules_lock() -> Iterator[None]:
+    """Thread-safe and cross-process lock guarding reads/writes to `~/.lai/schedules.json`."""
+    with _FILE_LOCK:
+        if os.name == "nt":
+            yield
+            return
+        import fcntl
+
+        lock_path = get_global_dir() / "schedules.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def get_schedules_file() -> Path:
@@ -83,12 +105,13 @@ def list_schedules(*, include_disabled: bool = True) -> list[dict[str, Any]]:
 def add_schedule(
     *,
     kind: str,
-    when: str,
+    when: str = "",
     message: str,
     action: str = "notify",
     platform: str = "feishu",
     target: str = "",
     label: str = "",
+    delay_minutes: int | None = None,
 ) -> dict[str, Any]:
     """Create and persist a new scheduled task in `~/.lai/schedules.json`."""
     k = (kind or "once").strip().lower()
@@ -101,39 +124,102 @@ def add_schedule(
     if not msg:
         raise ValueError("Schedule message/prompt cannot be empty.")
 
-    norm_when = _normalize_run_at(k, when)
-    items = _load_raw()
-    next_id = max((int(it.get("id", 0)) for it in items), default=0) + 1
-    now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    if delay_minutes is not None and int(delay_minutes) > 0:
+        k = "once"
+        target_dt = datetime.datetime.now() + datetime.timedelta(minutes=int(delay_minutes))
+        if target_dt.second >= 30:
+            target_dt = target_dt + datetime.timedelta(minutes=1)
+        norm_when = target_dt.strftime("%Y-%m-%d %H:%M")
+    else:
+        norm_when = _normalize_run_at(k, when)
 
-    entry: dict[str, Any] = {
-        "id": next_id,
-        "kind": k,
-        "when": norm_when,
-        "action": act,
-        "message": msg,
-        "label": (label or msg[:40]).strip(),
-        "platform": (platform or "feishu").strip().lower(),
-        "target": (target or "").strip(),
-        "enabled": True,
-        "created_at": now_iso,
-        "last_run": "",
-        "last_error": "",
-    }
-    items.append(entry)
-    _save_raw(items)
+    with _schedules_lock():
+        items = _load_raw()
+        next_id = max((int(it.get("id", 0)) for it in items), default=0) + 1
+        now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+        entry: dict[str, Any] = {
+            "id": next_id,
+            "kind": k,
+            "when": norm_when,
+            "action": act,
+            "message": msg,
+            "label": (label or msg[:40]).strip(),
+            "platform": (platform or "feishu").strip().lower(),
+            "target": (target or "").strip(),
+            "enabled": True,
+            "created_at": now_iso,
+            "last_run": "",
+            "last_error": "",
+        }
+        items.append(entry)
+        _save_raw(items)
     return entry
 
 
 def remove_schedule(task_id: int) -> dict[str, Any] | None:
     """Delete a scheduled task by ID."""
     tid = int(task_id)
-    items = _load_raw()
-    removed = next((it for it in items if int(it.get("id", 0)) == tid), None)
-    if removed is None:
-        return None
-    _save_raw([it for it in items if int(it.get("id", 0)) != tid])
+    with _schedules_lock():
+        items = _load_raw()
+        removed = next((it for it in items if int(it.get("id", 0)) == tid), None)
+        if removed is None:
+            return None
+        _save_raw([it for it in items if int(it.get("id", 0)) != tid])
     return removed
+
+
+def seconds_until_next_due(
+    tasks: list[dict[str, Any]],
+    now: datetime.datetime,
+    *,
+    max_sleep: float = DEFAULT_POLL_INTERVAL_SEC,
+) -> float:
+    """Compute bounded dynamic sleep duration until the earliest upcoming enabled task."""
+    cur = now.replace(tzinfo=None)
+    best: float | None = None
+
+    for task in tasks:
+        if not task.get("enabled", True):
+            continue
+        kind = str(task.get("kind", "once"))
+        when = str(task.get("when", "")).strip()
+        last_run = str(task.get("last_run", "")).strip()
+        due_dt: datetime.datetime | None = None
+
+        if kind == "once":
+            if last_run:
+                continue
+            try:
+                due_dt = datetime.datetime.strptime(when, "%Y-%m-%d %H:%M")
+            except ValueError:
+                continue
+        elif kind in ("daily", "weekdays"):
+            try:
+                tm = datetime.datetime.strptime(when, "%H:%M").time()
+            except ValueError:
+                continue
+            for day_offset in range(0, 8):
+                cand_date = cur.date() + datetime.timedelta(days=day_offset)
+                if kind == "weekdays" and cand_date.weekday() >= 5:
+                    continue
+                slot = f"{cand_date.strftime('%Y-%m-%d')} {when}"
+                if last_run == slot:
+                    continue
+                cand_dt = datetime.datetime.combine(cand_date, tm)
+                if cand_dt >= cur - datetime.timedelta(seconds=900):
+                    due_dt = cand_dt
+                    break
+
+        if due_dt is None:
+            continue
+        delta = (due_dt - cur).total_seconds()
+        if best is None or delta < best:
+            best = delta
+
+    if best is None:
+        return max(1.0, float(max_sleep))
+    return min(float(max_sleep), max(1.0, best))
 
 
 def is_task_due(task: dict[str, Any], now: datetime.datetime) -> bool:
@@ -192,6 +278,7 @@ class SchedulerService:
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._executor: ThreadPoolExecutor | None = None
         self._lock = threading.Lock()
         self.last_error: str = ""
         self.runs_completed: int = 0
@@ -216,6 +303,7 @@ class SchedulerService:
                 return False
             self._stop_event.clear()
             self.last_error = ""
+            self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lai-sched")
             self._thread = threading.Thread(
                 target=self._loop,
                 daemon=True,
@@ -231,21 +319,57 @@ class SchedulerService:
                 return False
             self._stop_event.set()
             t = self._thread
+            ex = self._executor
+            self._executor = None
         if t is not None:
             t.join(timeout=3.0)
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=False)
         self._log("Stopped scheduler service.")
         return True
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                self.tick_once()
+                self.tick_once(async_dispatch=True)
             except Exception as exc:
                 self.last_error = str(exc)
                 from core.session import append_error_log
 
                 append_error_log("scheduler.tick", str(exc), traceback.format_exc())
-            self._stop_event.wait(self.poll_interval)
+            sleep_sec = seconds_until_next_due(
+                _load_raw(),
+                datetime.datetime.now(),
+                max_sleep=self.poll_interval,
+            )
+            self._stop_event.wait(sleep_sec)
+
+    def _record_task_error(self, task_id: int, err_str: str) -> None:
+        with _schedules_lock():
+            items = _load_raw()
+            for it in items:
+                if int(it.get("id", 0)) == task_id:
+                    it["last_error"] = err_str
+                    _save_raw(items)
+                    break
+
+    def _run_dispatched_task(self, task_snapshot: dict[str, Any]) -> None:
+        tid = int(task_snapshot.get("id", 0))
+        try:
+            self._log(
+                f"Running task #{tid} ({task_snapshot.get('action')}): {task_snapshot.get('label')}"
+            )
+            self._execute_task(task_snapshot)
+            with self._lock:
+                self.runs_completed += 1
+        except Exception as exc:
+            err_str = str(exc) or exc.__class__.__name__
+            self.last_error = err_str
+            self._record_task_error(tid, err_str)
+            from core.session import append_error_log
+
+            append_error_log(f"scheduler.task#{tid}", err_str, traceback.format_exc())
+            self._log(f"Task #{tid} failed: {err_str}")
 
     def _execute_task(self, task: dict[str, Any]) -> None:
         action = str(task.get("action", "notify"))
@@ -277,46 +401,45 @@ class SchedulerService:
             raise RuntimeError("No chat connector sender registered in daemon.")
         self._sender(platform, outbound, target)
 
-    def tick_once(self, now: datetime.datetime | None = None) -> int:
-        """Check and run all due tasks once. Returns number of tasks triggered."""
+    def tick_once(
+        self,
+        now: datetime.datetime | None = None,
+        *,
+        async_dispatch: bool = False,
+    ) -> int:
+        """Scan due tasks, claim their slots atomically, and run/dispatch them."""
         cur_now = now or datetime.datetime.now()
-        items = _load_raw()
-        if not items:
-            return 0
+        due_snapshots: list[dict[str, Any]] = []
 
-        fired = 0
-        changed = False
-        for task in items:
-            if not is_task_due(task, cur_now):
-                continue
-            slot = (
-                task["when"]
-                if task.get("kind") == "once"
-                else f"{cur_now.strftime('%Y-%m-%d')} {task['when']}"
-            )
-            try:
-                self._log(f"Running task #{task.get('id')} ({task.get('action')}): {task.get('label')}")
-                self._execute_task(task)
+        with _schedules_lock():
+            items = _load_raw()
+            if not items:
+                return 0
+            changed = False
+            for task in items:
+                if not is_task_due(task, cur_now):
+                    continue
+                slot = (
+                    task["when"]
+                    if task.get("kind") == "once"
+                    else f"{cur_now.strftime('%Y-%m-%d')} {task['when']}"
+                )
                 task["last_run"] = slot
                 task["last_error"] = ""
                 if task.get("kind") == "once":
                     task["enabled"] = False
-                self.runs_completed += 1
-                fired += 1
+                due_snapshots.append(dict(task))
                 changed = True
-            except Exception as exc:
-                err_str = str(exc) or exc.__class__.__name__
-                task["last_error"] = err_str
-                task["last_run"] = slot
-                if task.get("kind") == "once":
-                    task["enabled"] = False
-                self.last_error = err_str
-                changed = True
-                from core.session import append_error_log
+            if changed:
+                _save_raw(items)
 
-                append_error_log(f"scheduler.task#{task.get('id')}", err_str, traceback.format_exc())
-                self._log(f"Task #{task.get('id')} failed: {err_str}")
+        if not due_snapshots:
+            return 0
 
-        if changed:
-            _save_raw(items)
-        return fired
+        executor = self._executor if async_dispatch else None
+        for snap in due_snapshots:
+            if executor is not None:
+                executor.submit(self._run_dispatched_task, snap)
+            else:
+                self._run_dispatched_task(snap)
+        return len(due_snapshots)

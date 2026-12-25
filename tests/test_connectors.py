@@ -257,11 +257,8 @@ class ConnectorsTest(unittest.TestCase):
                 pass
 
         reg = SkillRegistry()
-        self.assertEqual(
-            json.loads(reg.execute("load_skill", {"skill_name": "connect"}))["status"],
-            "activated",
-        )
-        # Verify connect tools require confirmation by default
+        # `connect` is declared eager: true, so its tools are pre-activated immediately
+        self.assertIsNotNone(reg.get_tool("chat_send_message"))
         self.assertTrue(reg.get_tool("chat_send_message").requires_confirm)
 
         f = self.tmp_path / "summary.md"

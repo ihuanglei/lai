@@ -111,6 +111,7 @@ class SkillMeta:
     kind: str = "tool"
     requires: list[str] = field(default_factory=list)
     default_confirm: bool = True
+    eager: bool = False
     command: SkillCommandMeta | None = None
     activated: bool = False
     instructions: str = ""
@@ -178,6 +179,7 @@ class SkillRegistry:
                 requires = [r.strip() for r in re.split(r"[\s,，]+", raw_req) if r.strip()]
                 kind = str(meta.get("kind") or ("domain" if requires else "tool")).strip().lower()
                 default_confirm = bool(meta.get("confirm", True))
+                eager = bool(meta.get("eager", False))
                 cmd_raw = str(meta.get("command") or "").strip()
                 cmd_meta: SkillCommandMeta | None = None
                 if cmd_raw.startswith("/"):
@@ -198,6 +200,7 @@ class SkillRegistry:
                     kind=kind,
                     requires=requires,
                     default_confirm=default_confirm,
+                    eager=eager,
                     command=cmd_meta,
                 )
                 if name in self._skill_map:
@@ -205,12 +208,24 @@ class SkillRegistry:
                 self.skills.append(item)
                 self._skill_map[name] = item
 
+        self._activate_eager_skills()
+
+    def _activate_eager_skills(self) -> None:
+        """Pre-activate lightweight skills declared with `eager: true` so tools are ready immediately."""
+        for sk in self.skills:
+            if sk.eager and not sk.activated:
+                try:
+                    self.activate(sk.name)
+                except Exception:
+                    pass
+
     def reset_active(self) -> None:
         self._active_tools.clear()
         for sk in self.skills:
             sk.activated = False
             sk.instructions = ""
             sk.tools.clear()
+        self._activate_eager_skills()
 
     def _resolve_entry_file(self, skill: SkillMeta) -> Path | None:
         if skill.entry:
@@ -502,6 +517,7 @@ class SkillRegistry:
             "\n\n---\n## 交互与本地技能调度原则",
             "1. **优先匹配领域业务技能（区分附件与查库）**：若用户本轮已附加本地文档/图片，优先直接基于附件内容回答，不要误加载无关的外部技能；若用户意图明确匹配下方「领域业务技能」，第一步直接调用 `load_skill` 加载并严格按其内部约定执行。",
             "2. **按需加载与克制提问**：能通过技能或工具自行查明的信息不要反问用户；仅在确实缺少必要上下文或存在歧义决策时，调用 `ask_user` 提供选项。若工具因环境错误失败或用户拒绝/取消，立即停止重试并结束本轮。当 `ask_user` 返回 `mode: 'free_text_instruction'` 时，按用户的自由输入灵活继续推进。",
+            "3. **严禁口头假装已执行**：凡涉及发消息、建定时提醒、记待办、写文件等动作，**必须真实调用对应工具并看到返回结果**后才能回复「已发送/已安排/已保存」。若目标工具尚未出现在当前工具列表中，必须先调用 `load_skill(skill_name=\"...\")` 解锁，绝不可跳过工具直接口头答应。",
         ]
         if domain_skills:
             lines.append("\n### 领域业务技能（命中对应场景时优先第一步加载）")

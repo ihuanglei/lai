@@ -20,13 +20,14 @@ def schedule_list() -> dict[str, Any]:
 
 
 def schedule_add(
-    kind: str,
-    when: str,
-    message: str,
+    kind: str = "once",
+    when: str = "",
+    message: str = "",
     action: str = "notify",
     platform: str = "feishu",
     target: str = "",
     label: str = "",
+    delay_minutes: int | None = None,
 ) -> dict[str, Any]:
     """Create a one-shot or recurring scheduled task and ensure the daemon scheduler is running."""
     entry = add_schedule(
@@ -37,6 +38,7 @@ def schedule_add(
         platform=platform,
         target=target,
         label=label,
+        delay_minutes=delay_minutes,
     )
     # Best-effort ensure the unified daemon scheduler service is running
     sess = os.getenv("LAI_SESSION", "lai").strip() or "lai"
@@ -85,28 +87,37 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "schedule_add",
         "label": "新增定时任务",
-        "label_arg": "when",
-        "description": "新增一次性提醒（kind='once', when='YYYY-MM-DD HH:MM'）或每日/工作日定时任务（kind='daily'|'weekdays', when='HH:MM'），到点推送到飞书等聊天通道。",
+        "label_arg": ("when", "delay_minutes"),
+        "description": (
+            "新增定时提醒或周期任务，到点推送到飞书等聊天通道。"
+            "相对时间（如“1分钟后”“30分钟后”）直接传 delay_minutes（整数分钟，自动按本地当前时间计算）；"
+            "固定时间传 kind='once'+when='YYYY-MM-DD HH:MM' 或 kind='daily'|'weekdays'+when='HH:MM'。"
+            "若需要到点查天气/查待办再发（如“1分钟后把上海天气发给我”），传 action='agent'！"
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "kind": {
                     "type": "string",
                     "enum": ["once", "daily", "weekdays"],
-                    "description": "调度类型：once（一次性）、daily（每天）、weekdays（周一至周五）",
+                    "description": "调度类型：once（一次性，默认）、daily（每天）、weekdays（周一至周五）",
                 },
                 "when": {
                     "type": "string",
-                    "description": "触发时间：once 用 'YYYY-MM-DD HH:MM'；daily/weekdays 用 'HH:MM'（24小时制）",
+                    "description": "固定触发时间：once 用 'YYYY-MM-DD HH:MM'；daily/weekdays 用 'HH:MM'（传了 delay_minutes 时可留空）",
+                },
+                "delay_minutes": {
+                    "type": "integer",
+                    "description": "相对延迟分钟数（如 1 表示 1 分钟后，30 表示半小时后）；适合“N分钟后提醒/发给我”",
                 },
                 "message": {
                     "type": "string",
-                    "description": "action='notify' 时为提醒文本；action='agent' 时为要执行的完整提示词",
+                    "description": "action='notify' 时为提醒文本；action='agent' 时为到点要执行的完整提示词（如“查询上海天气并简明汇报”）",
                 },
                 "action": {
                     "type": "string",
                     "enum": ["notify", "agent"],
-                    "description": "notify（纯文字直推，默认，不耗模型算力）或 agent（调用大模型查数据/汇总后再推送）",
+                    "description": "notify（纯文字直推，默认）或 agent（到点调用工具查天气/待办/数据后再推送）",
                 },
                 "platform": {
                     "type": "string",
@@ -121,7 +132,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "可选简短标题",
                 },
             },
-            "required": ["kind", "when", "message"],
+            "required": ["message"],
         },
         "handler": schedule_add,
     },
