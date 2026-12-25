@@ -101,10 +101,10 @@ class ConnectorsTest(unittest.TestCase):
         self.assertEqual(list_saved_sessions(), [])
 
         # Slash command works directly over the bridge
-        hist = bridge.handle_message(
-            IncomingMessage(platform="feishu", chat_id="oc_1", user_id="ou_alice", text="/history", message_id="m3")
+        help_reply = bridge.handle_message(
+            IncomingMessage(platform="feishu", chat_id="oc_1", user_id="ou_alice", text="/help", message_id="m3")
         )
-        self.assertTrue(hist)
+        self.assertTrue(help_reply)
 
     def test_bridge_interactive_tool_confirm_and_file_export(self) -> None:
         sent_texts: list[str] = []

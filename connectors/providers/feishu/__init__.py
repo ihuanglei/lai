@@ -19,6 +19,7 @@ SPEC = ConnectorSpec(
     description="Official WebSocket long-connection bot (no public IP required)",
     required_module="lark_oapi",
     install_pkg="lark-oapi",
+    log_tags=("[feishu]", "[Lark]"),
     secret_fields=[
         {
             "key": "app_id",

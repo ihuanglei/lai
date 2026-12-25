@@ -205,12 +205,7 @@ def get_agents_file() -> Path:
 
 
 def get_memory_file() -> Path:
-    root = get_workspace_dir()
-    upper = root / "MEMORY.md"
-    legacy = root / "memory.md"
-    if upper.is_file() or not legacy.is_file():
-        return upper
-    return legacy
+    return get_workspace_dir() / "MEMORY.md"
 
 
 def ensure_profile_files() -> tuple[Path, Path]:

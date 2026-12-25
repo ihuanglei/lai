@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from core.workspace import get_global_dir, get_workspace_dir
+from core.workspace import get_workspace_dir
 
 TODO_HEADER = "# Local TODOs\n"
 _VALID_PRIORITIES = ("P1", "P2", "P3")
@@ -48,16 +48,7 @@ class TodoItem:
 
 
 def get_todo_file() -> Path:
-    global_todo = get_global_dir() / "TODO.md"
-    if not global_todo.is_file():
-        legacy = get_workspace_dir() / "TODO.md"
-        if legacy.is_file() and legacy != global_todo:
-            try:
-                global_todo.parent.mkdir(parents=True, exist_ok=True)
-                global_todo.write_text(legacy.read_text(encoding="utf-8"), encoding="utf-8")
-            except OSError:
-                pass
-    return global_todo
+    return get_workspace_dir() / "TODO.md"
 
 
 def _normalize_priority(raw: str) -> str:

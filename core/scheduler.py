@@ -1,4 +1,4 @@
-"""Global lightweight task scheduler (`~/.lai/schedules.json`, stdlib-only).
+"""Lightweight local task scheduler (`.lai/schedules.json`, stdlib-only).
 
 Supports one-shot (`once`) and recurring (`daily`, `weekdays`) tasks with two actions:
 - `notify`: send a reminder message directly via a configured chat connector (zero LLM cost).
@@ -14,11 +14,11 @@ import json
 import os
 import threading
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
-from core.workspace import get_global_dir
+from core.workspace import get_workspace_dir
 
 VALID_KINDS = ("once", "daily", "weekdays")
 VALID_ACTIONS = ("notify", "agent")
@@ -27,15 +27,15 @@ _FILE_LOCK = threading.Lock()
 
 
 @contextlib.contextmanager
-def _schedules_lock() -> Iterator[None]:
-    """Thread-safe and cross-process lock guarding reads/writes to `~/.lai/schedules.json`."""
+def _schedules_lock() -> Generator[None, None, None]:
+    """Thread-safe and cross-process lock guarding reads/writes to `.lai/schedules.json`."""
     with _FILE_LOCK:
         if os.name == "nt":
             yield
             return
         import fcntl
 
-        lock_path = get_global_dir() / "schedules.lock"
+        lock_path = get_workspace_dir() / "schedules.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(lock_path, "a+", encoding="utf-8") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -46,7 +46,7 @@ def _schedules_lock() -> Iterator[None]:
 
 
 def get_schedules_file() -> Path:
-    d = get_global_dir()
+    d = get_workspace_dir()
     d.mkdir(parents=True, exist_ok=True)
     return d / "schedules.json"
 
@@ -379,6 +379,7 @@ class SchedulerService:
 
         if action == "agent":
             from core.engine import AgentEngine
+            from core.hooks import default_hooks
             from core.protocols import HeadlessUIAdapter
             from core.session import ChatSession
 
@@ -391,7 +392,7 @@ class SchedulerService:
             if self._pipe_provider is not None:
                 sess.remote_pipe = self._pipe_provider()
             ui = HeadlessUIAdapter(auto_approve=False)
-            engine = AgentEngine(sess, ui)
+            engine = AgentEngine(sess, ui, hooks=default_hooks(interactive=False))
             answer = engine.run_turn(message)
             outbound = answer.strip() or f"⏰ 定时任务执行完成：{task.get('label') or message}"
         else:

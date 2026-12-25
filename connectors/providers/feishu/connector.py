@@ -135,6 +135,7 @@ class FeishuConnector(BaseConnector):
         self._default_chats = sorted(allowed_chats or set())
         self._stopped = False
         self._ws_client: Any = None
+        self._ws_loop: Any = None
         self.bridge = ChannelBridge(
             callbacks=ChannelCallbacks(
                 send_text=self.send_markdown,
@@ -357,17 +358,17 @@ class FeishuConnector(BaseConnector):
         """Mark connector stopped so callbacks are ignored immediately and close underlying WS loop."""
         self._stopped = True
         ws = self._ws_client
+        loop = self._ws_loop
         self._ws_client = None
+        self._ws_loop = None
         if ws is not None:
-            for attr in ("_auto_reconnect",):
-                if hasattr(ws, attr):
-                    try:
-                        setattr(ws, attr, False)
-                    except Exception:
-                        pass
-            loop = getattr(ws, "_loop", None)
+            if hasattr(ws, "_auto_reconnect"):
+                try:
+                    setattr(ws, "_auto_reconnect", False)
+                except Exception:
+                    pass
             conn = getattr(ws, "_conn", None)
-            if loop is not None:
+            if loop is not None and not loop.is_closed():
                 try:
                     if conn is not None and hasattr(conn, "close"):
                         loop.call_soon_threadsafe(lambda: loop.create_task(conn.close()))
@@ -377,7 +378,16 @@ class FeishuConnector(BaseConnector):
 
     def run_forever(self) -> None:
         """Start the Feishu WebSocket long connection and block until interrupted."""
+        import asyncio
+        import lark_oapi.ws.client as lark_ws_client  # type: ignore[import-not-found]
+
         self._stopped = False
+        # Bind a dedicated event loop to this worker thread so stop/restart works cleanly in lai-daemon
+        new_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(new_loop)
+        lark_ws_client.loop = new_loop
+        self._ws_loop = new_loop
+
         event_handler = (
             self._lark.EventDispatcherHandler.builder("", "")
             .register_p2_im_message_receive_v1(self._on_im_message)
@@ -404,4 +414,10 @@ class FeishuConnector(BaseConnector):
             ws_client.start()
         finally:
             self._ws_client = None
+            self._ws_loop = None
+            try:
+                if not new_loop.is_closed():
+                    new_loop.close()
+            except Exception:
+                pass
             self.bridge.close()

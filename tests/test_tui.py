@@ -143,12 +143,20 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause(0.05)
             app.append_user_message(r"\[red] &questionId=2188")
             app.append_tool_start("web_search", {"query": r"\[tag] &foo=1"}, label="联网搜索")
+            app.append_tool_start("export_csv", {"name": "out.csv"}, label="导出文件")
+            self.assertEqual(len(app._active_tools), 2)
             app.finish_tool_call("web_search", tricky_output, approved=True)
+            exp = self.tmp_path / "out.csv"
+            exp.write_text("a,b\n1,2\n", encoding="utf-8")
+            app.append_export_card(exp, row_count=1, tool_name="export_csv")
+            self.assertEqual(len(app._active_tools), 0)
             handle = await app.begin_assistant_stream(expand_think=False, raw_mode=True, assistant_name="LAI")
             app.update_stream_thinking(handle, "Thinking", r"\[tag] &questionId=2188", force_expand=True)
             app.update_stream_answer(handle, r"\[tag] &questionId=2188", raw_mode=True)
+            app.append_divider_banner("Conversation compacted", "12 messages summarized · context 46.1k → ~5.2k (1.8k summary) · took 6.4s")
             await pilot.pause(0.05)
             self.assertFalse(handle["thinking_box"].collapsed)
+            self.assertEqual(len(app.query(".divider-banner")), 1)
 
     async def test_unexpected_worker_exception_does_not_crash_and_logs_error(self) -> None:
         from core.session import get_daily_log_file, get_error_log_file

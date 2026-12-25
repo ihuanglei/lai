@@ -168,16 +168,27 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(session.messages[-1], {"role": "assistant", "content": "Clean final answer."})
 
     def test_generic_export_event_without_hardcoded_tool_name(self) -> None:
+        from core.hooks import ExportHook, ToolCallContext, TurnContext
+
         empty = self.tmp_path / "empty_skills"
         empty.mkdir()
         session = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
         ui = HeadlessUIAdapter(auto_approve=True)
-        engine = AgentEngine(session=session, ui=ui)
+        hook = ExportHook()
+        ctx = TurnContext(session=session, ui=ui, user_input="export", log_user_text="export")
+        call = ToolCallContext(
+            name="custom_any_exporter",
+            arguments={},
+            label="custom_any_exporter",
+            interactive=False,
+            requires_confirm=False,
+        )
 
         out_file = self.tmp_path / "summary.csv"
         out_file.write_text("k,v\na,1\n", encoding="utf-8")
-        redacted = engine._handle_export_if_needed(
-            "custom_any_exporter",
+        redacted = hook.on_tool_post_execute(
+            ctx,
+            call,
             json.dumps({"status": "exported", "file": str(out_file), "filename": "summary.csv", "row_count": 1}),
         )
         self.assertTrue(any(isinstance(e, ExportReadyEvent) and e.filename == "summary.csv" for e in ui.events))
@@ -381,6 +392,7 @@ class CoreTest(unittest.TestCase):
         ok_res = compact_session(session, ui, focus="keep totals", manual=True)
         self.assertTrue(ok_res.compacted)
         self.assertLess(ok_res.after_chars, ok_res.before_chars)
+        self.assertGreaterEqual(ok_res.elapsed_sec, 0.0)
         self.assertFalse(captured_payloads[0]["think"])
         self.assertNotIn("tools", captured_payloads[0])
         self.assertEqual(session.messages[0]["role"], "system")
@@ -388,6 +400,24 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(session.messages[2]["role"], "assistant")
         self.assertEqual(session.messages[3]["content"], "Turn 2: analyze report")
         self.assertEqual(session.messages[-1]["content"], "Turn 3 answer: done.")
+
+        # Verify manual /compact emits a DividerEvent with stats and no PanelEvent
+        from core.commands import commands
+        from core.events import DividerEvent, PanelEvent
+
+        cmd_ui = HeadlessUIAdapter()
+        session.messages.extend(
+            [
+                {"role": "user", "content": "Turn 4: more work"},
+                {"role": "assistant", "content": "Turn 4 answer."},
+            ]
+        )
+        handled, _ = commands.dispatch(session, cmd_ui, "/compact")
+        self.assertTrue(handled)
+        dividers = [e for e in cmd_ui.events if isinstance(e, DividerEvent)]
+        self.assertEqual(len(dividers), 1)
+        self.assertIn("·", dividers[0].subtitle)
+        self.assertFalse(any(isinstance(e, PanelEvent) for e in cmd_ui.events))
 
     def test_engine_auto_compacts_when_context_exceeds_threshold(self) -> None:
         from core.compact import SUMMARY_MARKER
@@ -652,6 +682,306 @@ class CoreTest(unittest.TestCase):
         self.assertFalse(svc.is_running())
         self.assertEqual(svc.start({})["status"], "started")
         self.assertEqual(svc.stop()["status"], "stopped")
+
+    def test_engine_transient_retry_recovers_without_error_event(self) -> None:
+        from core.events import ErrorEvent
+
+        class FlakyPipe:
+            def __init__(self) -> None:
+                self.attempts = 0
+                self.closed = 0
+
+            def connect(self, progress_runner=None) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed += 1
+
+            def stream_chat(self, payload, progress_runner=None):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise TimeoutError("Connection timed out")
+                yield {"type": "content", "text": "Recovered reply."}
+                yield {"type": "done"}
+
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        session = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
+        pipe = FlakyPipe()
+        session.remote_pipe = pipe  # type: ignore[assignment]
+        ui = HeadlessUIAdapter()
+        engine = AgentEngine(session, ui)
+
+        ans = engine.run_turn("ping")
+        self.assertEqual(ans, "Recovered reply.")
+        self.assertEqual(pipe.attempts, 2)
+        self.assertEqual(pipe.closed, 1)
+        self.assertFalse(any(isinstance(e, ErrorEvent) for e in ui.events))
+
+    def test_engine_parallel_tools_preserve_order_and_step_persistence(self) -> None:
+        from core.skills import ToolSpec
+
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        reg = SkillRegistry(skills_dir=empty)
+
+        def _slow_echo(tag: str = "") -> dict:
+            time.sleep(0.08)
+            return {"tag": tag}
+
+        reg._active_tools["slow_echo"] = ToolSpec(
+            name="slow_echo",
+            description="slow echo",
+            parameters={"type": "object", "properties": {"tag": {"type": "string"}}},
+            handler=_slow_echo,
+            skill_name="test",
+            requires_confirm=False,
+        )
+
+        class MultiToolThenFailPipe:
+            def __init__(self) -> None:
+                self.step = 0
+
+            def connect(self, progress_runner=None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def stream_chat(self, payload, progress_runner=None):
+                self.step += 1
+                if self.step == 1:
+                    yield {
+                        "type": "tool_calls",
+                        "calls": [
+                            {"function": {"name": "slow_echo", "arguments": {"tag": "first"}}},
+                            {"function": {"name": "slow_echo", "arguments": {"tag": "second"}}},
+                            {"function": {"name": "slow_echo", "arguments": {"tag": "third"}}},
+                        ],
+                    }
+                    yield {"type": "done"}
+                else:
+                    raise RuntimeError("hard failure on step 2")
+
+        session = ChatSession(session="t", remote_dir="/tmp", registry=reg, persist=True)
+        session.remote_pipe = MultiToolThenFailPipe()  # type: ignore[assignment]
+        ui = HeadlessUIAdapter(auto_approve=True)
+        engine = AgentEngine(session, ui, max_parallel_tools=3)
+
+        t0 = time.monotonic()
+        ans = engine.run_turn("run three tools")
+        elapsed = time.monotonic() - t0
+
+        # Parallel execution of 3 x 0.08s tools should finish well under serial 0.24s
+        self.assertLess(elapsed, 0.21)
+        self.assertEqual(ans, "")
+
+        # Tool messages must preserve original call order and survive step-2 failure
+        tool_msgs = [m for m in session.messages if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 3)
+        self.assertEqual([json.loads(m["content"])["tag"] for m in tool_msgs], ["first", "second", "third"])
+
+        # Step 1 state was incrementally persisted to disk before step 2 failed
+        from core.session import get_sessions_dir
+
+        saved_files = [p for p in get_sessions_dir().glob("*.json") if p.name != "latest.json"]
+        self.assertEqual(len(saved_files), 1)
+        saved_data = json.loads(saved_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(len([m for m in saved_data["messages"] if m.get("role") == "tool"]), 3)
+
+    def test_engine_step_level_auto_compaction_mid_turn(self) -> None:
+        from core.compact import SUMMARY_MARKER
+        from core.skills import ToolSpec
+
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        reg = SkillRegistry(skills_dir=empty)
+        reg._active_tools["big_fetch"] = ToolSpec(
+            name="big_fetch",
+            description="returns large text",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda: {"blob": "X" * 35000},
+            skill_name="test",
+            requires_confirm=False,
+        )
+
+        session = ChatSession(session="t", remote_dir="/tmp", registry=reg)
+        # Seed 2 compact prior turns (below threshold before turn starts)
+        session.messages.append({"role": "user", "content": "Old turn 1"})
+        session.messages.append({"role": "assistant", "content": "Old answer 1"})
+        session.messages.append({"role": "user", "content": "Old turn 2"})
+        session.messages.append({"role": "assistant", "content": "Old answer 2"})
+
+        class MidTurnCompactPipe:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def connect(self, progress_runner=None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def stream_chat(self, payload, progress_runner=None):
+                self.calls += 1
+                if self.calls == 1:
+                    # Step 1: request big tool output (exceeds threshold after tool returns)
+                    yield {
+                        "type": "tool_calls",
+                        "calls": [{"function": {"name": "big_fetch", "arguments": {}}}],
+                    }
+                    yield {"type": "done"}
+                elif self.calls == 2:
+                    # Step 2 pre-step hook triggers compaction call (think=False, no tools)
+                    assert not payload.get("think")
+                    assert "tools" not in payload
+                    yield {"type": "content", "text": "- Compacted older turns mid-turn."}
+                    yield {"type": "done"}
+                else:
+                    # Step 2 actual model call after compaction
+                    yield {"type": "content", "text": "Done after mid-turn compaction."}
+                    yield {"type": "done"}
+
+        pipe = MidTurnCompactPipe()
+        session.remote_pipe = pipe  # type: ignore[assignment]
+        ui = HeadlessUIAdapter(auto_approve=True)
+        engine = AgentEngine(session, ui)
+
+        ans = engine.run_turn("fetch big data")
+        self.assertEqual(ans, "Done after mid-turn compaction.")
+        self.assertEqual(pipe.calls, 3)
+        self.assertTrue(session.messages[1]["content"].startswith(SUMMARY_MARKER))
+        self.assertEqual(session.messages[-1]["content"], "Done after mid-turn compaction.")
+
+    def test_engine_stream_overflow_error_triggers_compaction_retry(self) -> None:
+        from core.compact import SUMMARY_MARKER
+
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        session = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
+        session.messages.append({"role": "user", "content": "Turn 1"})
+        session.messages.append({"role": "assistant", "content": "Answer 1"})
+        session.messages.append({"role": "user", "content": "Turn 2"})
+        session.messages.append({"role": "assistant", "content": "Answer 2"})
+
+        class StreamOverflowPipe:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def connect(self, progress_runner=None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def stream_chat(self, payload, progress_runner=None):
+                self.calls += 1
+                if self.calls == 1:
+                    yield {"type": "error", "message": "Ollama error: context length exceeded"}
+                elif self.calls == 2:
+                    yield {"type": "content", "text": "- Compacted after overflow."}
+                    yield {"type": "done"}
+                else:
+                    yield {"type": "content", "text": "Recovered after overflow compaction."}
+                    yield {"type": "done"}
+
+        pipe = StreamOverflowPipe()
+        session.remote_pipe = pipe  # type: ignore[assignment]
+        ui = HeadlessUIAdapter()
+        engine = AgentEngine(session, ui)
+        ans = engine.run_turn("new question")
+        self.assertEqual(ans, "Recovered after overflow compaction.")
+        self.assertEqual(pipe.calls, 3)
+        self.assertTrue(session.messages[1]["content"].startswith(SUMMARY_MARKER))
+        from core.events import ErrorEvent
+
+        self.assertFalse(any(isinstance(e, ErrorEvent) for e in ui.events))
+
+        # Single-turn overflow must NOT compact away the only user turn and retry with assistant-ending messages
+        solo_session = ChatSession(session="solo", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
+
+        class SoloOverflowPipe:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def connect(self, progress_runner=None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def stream_chat(self, payload, progress_runner=None):
+                self.calls += 1
+                yield {"type": "error", "message": "Ollama error: context length exceeded"}
+
+        solo_pipe = SoloOverflowPipe()
+        solo_session.remote_pipe = solo_pipe  # type: ignore[assignment]
+        solo_ui = HeadlessUIAdapter()
+        solo_engine = AgentEngine(solo_session, solo_ui)
+        self.assertEqual(solo_engine.run_turn("giant single prompt"), "")
+        self.assertEqual(solo_pipe.calls, 1)
+        self.assertEqual(len([e for e in solo_ui.events if isinstance(e, ErrorEvent)]), 1)
+
+    def test_engine_confirm_tools_run_serially_and_emit_result_without_export_hook(self) -> None:
+        from core.events import ToolResultEvent
+        from core.skills import ToolSpec
+
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        reg = SkillRegistry(skills_dir=empty)
+        order: list[str] = []
+
+        def _mutating_tool(tag: str = "") -> dict:
+            order.append(f"start:{tag}")
+            time.sleep(0.03)
+            order.append(f"end:{tag}")
+            return {"ok": tag}
+
+        reg._active_tools["write_op"] = ToolSpec(
+            name="write_op",
+            description="mutating op",
+            parameters={"type": "object", "properties": {"tag": {"type": "string"}}},
+            handler=_mutating_tool,
+            skill_name="test",
+            requires_confirm=True,
+        )
+
+        class TwoWritePipe:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def connect(self, progress_runner=None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def stream_chat(self, payload, progress_runner=None):
+                self.calls += 1
+                if self.calls == 1:
+                    yield {
+                        "type": "tool_calls",
+                        "calls": [
+                            {"function": {"name": "write_op", "arguments": {"tag": "A"}}},
+                            {"function": {"name": "write_op", "arguments": {"tag": "B"}}},
+                        ],
+                    }
+                    yield {"type": "done"}
+                else:
+                    yield {"type": "content", "text": "All written."}
+                    yield {"type": "done"}
+
+        session = ChatSession(session="t", remote_dir="/tmp", registry=reg)
+        session.always_allow_tools = True
+        session.remote_pipe = TwoWritePipe()  # type: ignore[assignment]
+        ui = HeadlessUIAdapter(auto_approve=True)
+        # Empty hooks list verifies ToolResultEvent is emitted by engine itself
+        engine = AgentEngine(session, ui, hooks=[])
+        ans = engine.run_turn("write A and B")
+        self.assertEqual(ans, "All written.")
+        self.assertEqual(order, ["start:A", "end:A", "start:B", "end:B"])
+        result_events = [e for e in ui.events if isinstance(e, ToolResultEvent)]
+        self.assertEqual(len(result_events), 2)
 
 
 if __name__ == "__main__":

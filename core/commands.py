@@ -16,10 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from core.compact import compact_session
+from core.compact import compact_session, format_compact_duration, format_compact_size
 from core.events import (
     AttachmentsChangedEvent,
     ClearViewEvent,
+    DividerEvent,
     ErrorEvent,
     InfoEvent,
     LanguageChangedEvent,
@@ -621,6 +622,112 @@ def cmd_stop(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(InfoEvent(t("cmd.stop.done", session=session.session)))
 
 
+def _escape_markup(text: str) -> str:
+    """Escape Rich markup brackets safely without importing UI libraries in core."""
+    return (text or "").replace("[", "\\[")
+
+
+def _format_service_badge(name: str, running: bool) -> str:
+    safe_name = _escape_markup(name)
+    if running:
+        return f"[#9ece6a]● {safe_name}[/#9ece6a]"
+    return f"[#f7768e]○ {safe_name}[/#f7768e]"
+
+
+@commands.register(
+    "/daemon",
+    "cmd.desc.daemon",
+    completer=_static_subcommands(
+        [
+            ("restart", "Restart local lai-daemon (keeps Colab GPU running)"),
+            ("status", "Show lai-daemon PID and managed services"),
+            ("stop", "Stop local lai-daemon without releasing Colab GPU"),
+        ]
+    ),
+)
+def cmd_daemon(session: ChatSession, ui: UIAdapter, arg: str) -> None:
+    action = (arg.strip().split()[0].lower()) if arg.strip() else "status"
+
+    if action == "status":
+        info = read_daemon_info(session.session)
+        pong = ping_daemon(info, connect_remote=False, timeout=1.5) if info else None
+        if not info or not pong or pong.get("type") != "pong":
+            ui.on_event(InfoEvent(t("cmd.status.pipe_stopped")))
+            return
+        ssh_state = t("cmd.status.ssh_on") if pong.get("alive") else t("cmd.status.ssh_off")
+        lines = [
+            _escape_markup(t("cmd.status.pipe_running", pid=info["pid"], port=info["port"], ssh=ssh_state))
+        ]
+        svc_resp = daemon_rpc(session.session, {"cmd": "svc_list"}, auto_start=False, timeout=1.5)
+        if svc_resp and svc_resp.get("type") == "services":
+            for svc in svc_resp.get("services") or []:
+                sname = str(svc.get("name", ""))
+                if sname == "pipe":
+                    continue
+                lines.append(f"  {_format_service_badge(sname, bool(svc.get('running')))}")
+        ui.on_event(PanelEvent(title=t("cmd.daemon.panel_title"), body="\n".join(lines), markup=True))
+        return
+
+    if action == "stop":
+        session.get_pipe().close()
+        stopped = stop_pipe_daemon(session.session)
+        if stopped:
+            ui.on_event(InfoEvent(t("cmd.daemon.stopped")))
+        else:
+            ui.on_event(InfoEvent(t("cmd.daemon.not_running")))
+        return
+
+    if action == "restart":
+        # Remember running connector services so we can restore them after daemon restarts
+        running_connectors: list[str] = []
+        svc_resp = daemon_rpc(session.session, {"cmd": "svc_list"}, auto_start=False, timeout=1.5)
+        if svc_resp and svc_resp.get("type") == "services":
+            for svc in svc_resp.get("services") or []:
+                sname = str(svc.get("name", ""))
+                if sname.startswith("connector:") and svc.get("running"):
+                    running_connectors.append(sname)
+
+        def _do_restart() -> list[str]:
+            session.get_pipe().close()
+            stop_pipe_daemon(session.session)
+            session.get_pipe().connect(timeout=25.0)
+            restored: list[str] = []
+            for cname in running_connectors:
+                resp = daemon_rpc(
+                    session.session,
+                    {
+                        "cmd": "svc_start",
+                        "name": cname,
+                        "options": {
+                            "session_name": session.session,
+                            "remote_dir": session.remote_dir,
+                            "lang": get_lang(),
+                            "think": session.think,
+                        },
+                    },
+                    remote_dir=session.remote_dir,
+                    auto_start=False,
+                    timeout=5.0,
+                )
+                if resp and resp.get("status") in ("started", "already_running"):
+                    restored.append(cname)
+            return restored
+
+        try:
+            restored = ui.run_with_progress(t("cmd.daemon.restarting"), _do_restart)
+        except Exception as exc:
+            ui.on_event(ErrorEvent(t("cmd.daemon.restart_failed", err=str(exc))))
+            return
+
+        info = read_daemon_info(session.session)
+        pid = info.get("pid", "-") if info else "-"
+        extra = f" ({', '.join(restored)})" if restored else ""
+        ui.on_event(InfoEvent(t("cmd.daemon.restarted", pid=pid, extra=extra)))
+        return
+
+    ui.on_event(WarningEvent(t("cmd.daemon.usage")))
+
+
 @commands.register("/status", "cmd.desc.status")
 def cmd_status(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     pipe_line = t("cmd.status.pipe_stopped")
@@ -636,11 +743,13 @@ def cmd_status(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     if info and pong and pong.get("type") == "pong":
         ssh_state = t("cmd.status.ssh_on") if pong.get("alive") else t("cmd.status.ssh_off")
         header_lines.append(
-            t(
-                "cmd.status.pipe_running",
-                pid=info["pid"],
-                port=info["port"],
-                ssh=ssh_state,
+            _escape_markup(
+                t(
+                    "cmd.status.pipe_running",
+                    pid=info["pid"],
+                    port=info["port"],
+                    ssh=ssh_state,
+                )
             )
         )
         svc_resp = daemon_rpc(session.session, {"cmd": "svc_list"}, auto_start=False, timeout=1.5)
@@ -650,16 +759,15 @@ def cmd_status(session: ChatSession, ui: UIAdapter, arg: str) -> None:
                 sname = str(svc.get("name", ""))
                 if sname == "pipe":
                     continue
-                mark = "●" if svc.get("running") else "○"
-                svc_parts.append(f"{mark} {sname}")
+                svc_parts.append(_format_service_badge(sname, bool(svc.get("running"))))
             if svc_parts:
                 header_lines.append(t("cmd.status.services_line", services="  ".join(svc_parts)))
     else:
-        header_lines.append(pipe_line)
+        header_lines.append(_escape_markup(pipe_line))
 
     header = "\n".join(header_lines)
-    body = f"{header}\n\n{out}".strip() if out else header
-    ui.on_event(PanelEvent(title=t("cmd.status.panel_title"), body=body))
+    body = f"{header}\n\n{_escape_markup(out)}".strip() if out else header
+    ui.on_event(PanelEvent(title=t("cmd.status.panel_title"), body=body, markup=True))
 
 
 @commands.register(
@@ -803,21 +911,6 @@ def cmd_raw(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(InfoEvent(t("cmd.raw.toggled", mode=mode)))
 
 
-@commands.register("/history", "cmd.desc.history")
-def cmd_history(session: ChatSession, ui: UIAdapter, arg: str) -> None:
-    think = t("app.toolbar_on") if session.think else t("app.toolbar_off")
-    ui.on_event(
-        InfoEvent(
-            t(
-                "cmd.history.summary",
-                turns=session.user_turns(),
-                chars=session.total_chars(),
-                think=think,
-            )
-        )
-    )
-
-
 @commands.register("/compact", "cmd.desc.compact")
 def cmd_compact(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     res = compact_session(session, ui, focus=arg, manual=True)
@@ -828,20 +921,16 @@ def cmd_compact(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         ui.on_event(ErrorEvent(t("compact.failed", err=res.error or t("stream.remote_error"))))
         return
     ui.on_event(
-        InfoEvent(
-            t(
-                "compact.done",
+        DividerEvent(
+            title=t("compact.banner_title"),
+            subtitle=t(
+                "compact.stats",
                 count=res.compacted_messages,
-                before=res.before_chars,
-                after=res.after_chars,
-            )
-        )
-    )
-    ui.on_event(
-        PanelEvent(
-            title=t("compact.panel_title"),
-            body=res.summary,
-            markdown=True,
+                before=format_compact_size(res.before_chars),
+                after=format_compact_size(res.after_chars),
+                summary=format_compact_size(len(res.summary)),
+                elapsed=format_compact_duration(res.elapsed_sec),
+            ),
         )
     )
 

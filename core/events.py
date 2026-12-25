@@ -43,6 +43,7 @@ class ExportReadyEvent:
     file_path: Path
     filename: str
     row_count: int | None = None
+    tool_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,13 @@ class PanelEvent:
     title: str
     body: str
     markdown: bool = False
+    markup: bool = False
+
+
+@dataclass(frozen=True)
+class DividerEvent:
+    title: str
+    subtitle: str = ""
 
 
 @dataclass(frozen=True)

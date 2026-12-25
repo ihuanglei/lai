@@ -8,16 +8,12 @@ import json
 import os
 import pkgutil
 import re
-import signal
-import subprocess
-import sys
-import time
 from pathlib import Path
 from typing import Any
 
 import config  # noqa: F401 - triggers `.env` loading
 from connectors.base import BaseConnector, ConnectorSpec
-from core.pipe_daemon import daemon_rpc, is_pid_alive
+from core.pipe_daemon import daemon_rpc
 from core.workspace import PROJECT_ROOT, get_workspace_dir
 
 SECRETS_FILE = PROJECT_ROOT / ".secrets.json"
@@ -176,35 +172,6 @@ def split_csv_values(raw: str) -> set[str]:
     return {tok.strip() for tok in re.split(r"[\s,]+", raw.strip()) if tok.strip()}
 
 
-def _pid_file(platform: str) -> Path:
-    d = get_workspace_dir() / "connectors"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / f"{platform}.pid"
-
-
-def log_file_for(platform: str) -> Path:
-    d = get_workspace_dir() / "logs"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / f"connector_{platform}.log"
-
-
-def get_running_pid(platform: str) -> int | None:
-    pfile = _pid_file(platform)
-    if not pfile.is_file():
-        return None
-    try:
-        pid = int(pfile.read_text(encoding="utf-8").strip())
-    except (ValueError, OSError):
-        return None
-    if is_pid_alive(pid):
-        return pid
-    try:
-        pfile.unlink()
-    except OSError:
-        pass
-    return None
-
-
 def _default_session() -> str:
     return os.getenv("LAI_SESSION", "lai").strip() or "lai"
 
@@ -226,13 +193,6 @@ def get_connector_status(platform: str, *, session_name: str | None = None) -> d
                 pid = int(resp.get("pid") or 0) or None
                 break
 
-    # Legacy standalone PID fallback (if user still has an older process running)
-    if not running:
-        legacy_pid = get_running_pid(spec.name)
-        if legacy_pid is not None:
-            running = True
-            pid = legacy_pid
-
     return {
         "platform": spec.name,
         "title": spec.title,
@@ -244,6 +204,7 @@ def get_connector_status(platform: str, *, session_name: str | None = None) -> d
 
 
 def tail_connector_logs(platform: str, lines: int = 30, *, session_name: str | None = None) -> str:
+    spec = get_connector_spec(platform)
     sess = session_name or _default_session()
     collected: list[str] = []
 
@@ -258,14 +219,10 @@ def tail_connector_logs(platform: str, lines: int = 30, *, session_name: str | N
 
     daemon_log = get_workspace_dir() / "logs" / f"pipe_{sess}.log"
     if daemon_log.is_file():
-        tag_prefixes = (f"[{platform}]", "[Lark]") if platform == "feishu" else (f"[{platform}]",)
+        tag_prefixes = spec.log_tags if (spec and spec.log_tags) else (f"[{platform}]",)
         for ln in daemon_log.read_text(encoding="utf-8", errors="replace").splitlines():
             if any(p in ln for p in tag_prefixes):
                 collected.append(ln)
-
-    legacy_log = log_file_for(platform)
-    if not collected and legacy_log.is_file():
-        collected.extend(legacy_log.read_text(encoding="utf-8", errors="replace").splitlines())
 
     return "\n".join(collected[-max(1, lines) :])
 
@@ -296,11 +253,6 @@ def start_connector_daemon(
     if not is_connector_configured(spec.name):
         return {"status": "not_configured", "error": f"Connector `{spec.name}` is not configured yet."}
 
-    # Clean up any legacy standalone connector PID first so we never run duplicates
-    legacy_pid = get_running_pid(spec.name)
-    if legacy_pid is not None:
-        _stop_legacy_pid(spec.name, legacy_pid)
-
     resp = daemon_rpc(
         session_name,
         {
@@ -328,26 +280,6 @@ def start_connector_daemon(
     }
 
 
-def _stop_legacy_pid(platform: str, pid: int) -> None:
-    try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=5)
-        else:
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except Exception:
-                os.kill(pid, signal.SIGTERM)
-    except OSError:
-        pass
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and is_pid_alive(pid):
-        time.sleep(0.1)
-    try:
-        _pid_file(platform).unlink()
-    except OSError:
-        pass
-
-
 def stop_connector_daemon(platform: str, *, session_name: str | None = None) -> dict[str, Any]:
     """Stop `platform` inside the unified `lai-daemon` (without affecting pipe or scheduler)."""
     spec = get_connector_spec(platform)
@@ -355,9 +287,6 @@ def stop_connector_daemon(platform: str, *, session_name: str | None = None) -> 
         return {"status": "unknown", "error": f"Unknown connector: {platform}"}
 
     sess = session_name or _default_session()
-    stopped_any = False
-    stopped_pid: int | None = None
-
     resp = daemon_rpc(
         sess,
         {"cmd": "svc_stop", "name": f"connector:{spec.name}"},
@@ -365,17 +294,7 @@ def stop_connector_daemon(platform: str, *, session_name: str | None = None) -> 
         timeout=5.0,
     )
     if resp and resp.get("status") == "stopped":
-        stopped_any = True
-        stopped_pid = resp.get("pid")
-
-    legacy_pid = get_running_pid(spec.name)
-    if legacy_pid is not None:
-        _stop_legacy_pid(spec.name, legacy_pid)
-        stopped_any = True
-        stopped_pid = legacy_pid
-
-    if stopped_any:
-        return {"status": "stopped", "pid": stopped_pid}
+        return {"status": "stopped", "pid": resp.get("pid")}
     return {"status": "not_running"}
 
 

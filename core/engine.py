@@ -1,49 +1,69 @@
-"""Core AgentEngine: UI-agnostic multi-step Tool Calling loop."""
+"""Core AgentEngine: thin, UI-agnostic Turn -> Step -> Tool Calling loop."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
-import time
 import traceback
-from pathlib import Path
 from typing import Any
 
-import config
-from core.compact import auto_compact_threshold, compact_session
 from core.events import (
     AttachmentsChangedEvent,
     ErrorEvent,
-    ExportReadyEvent,
-    InfoEvent,
     ToolResultEvent,
     ToolStartEvent,
     WarningEvent,
 )
+from core.hooks import (
+    LoopHook,
+    ToolCallContext,
+    TurnContext,
+    default_hooks,
+)
 from core.i18n import t
 from core.protocols import UIAdapter
-from core.session import ChatSession, append_daily_log, append_error_log
+from core.session import ChatSession, append_error_log
 
-STEP_CHECKPOINT = 10
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 TOOL_CALL_TAG_RE = re.compile(r"<tool_call>.*?</tool_call>\s*", re.DOTALL)
+DEFAULT_MAX_PARALLEL_TOOLS = 4
+MAX_REQUEST_RETRIES = 2
 
 
 class AgentEngine:
-    """Frontend-agnostic multi-turn conversation and tool-calling orchestrator."""
+    """Frontend-agnostic multi-turn conversation and tool-calling orchestrator.
 
-    def __init__(self, session: ChatSession, ui: UIAdapter) -> None:
+    Drives the core loop ("call model -> run tools -> loop") while delegating
+    cross-cutting concerns (compaction, transient retries, tool confirmation,
+    export handling, checkpoints, persistence) to composable `LoopHook` plugins.
+    """
+
+    def __init__(
+        self,
+        session: ChatSession,
+        ui: UIAdapter,
+        *,
+        hooks: list[LoopHook] | None = None,
+        max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,
+    ) -> None:
         self.session = session
         self.ui = ui
+        self.hooks: list[LoopHook] = list(hooks) if hooks is not None else default_hooks()
+        self.max_parallel_tools = max(1, int(max_parallel_tools))
         # Bind the active UI adapter so interactive tools work with any frontend
         self.session.registry.bind_ui(ui)
 
-    def _call_remote(
+    def _call_remote_once(
         self,
         tools: list[dict[str, Any]] | None,
         *,
         think_override: bool | None = None,
-    ) -> tuple[str, str, list[dict[str, Any]], bool, str]:
+    ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool, str]:
+        """Execute a single remote LLM stream call.
+
+        Returns `(reply, thought, calls, ok, err_msg, interrupted, tb_text)`.
+        """
         pipe = self.session.get_pipe()
         payload: dict[str, Any] = {
             "cmd": "chat",
@@ -58,26 +78,68 @@ class AgentEngine:
         try:
             pipe.connect(progress_runner=self.ui.run_with_progress)
             events = pipe.stream_chat(payload, progress_runner=self.ui.run_with_progress)
+            stream_errors: list[str] = []
+
+            def _observe_stream():
+                for ev in events:
+                    if ev.get("type") == "error":
+                        msg = str(ev.get("message") or "").strip()
+                        if msg:
+                            stream_errors.append(msg)
+                    yield ev
+
             reply, thought, calls, ok = self.ui.render_stream(
-                events,
+                _observe_stream(),
                 expand_think=self.session.expand_think,
                 raw_mode=self.session.raw_mode,
                 assistant_name=self.session.assistant_name,
             )
-            return reply, thought, calls, ok, ("" if ok else t("stream.remote_error"))
+            err_detail = "" if ok else (stream_errors[-1] if stream_errors else t("stream.remote_error"))
+            return reply, thought, calls, ok, err_detail, False, ""
         except KeyboardInterrupt:
             pipe.close()
             msg = t("engine.interrupted")
             self.ui.on_event(WarningEvent(msg))
-            return "", "", [], False, msg
+            return "", "", [], False, msg, True, ""
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__
-            append_error_log("remote_call", err_msg, traceback.format_exc())
+            return "", "", [], False, err_msg, False, traceback.format_exc()
+
+    def _call_remote_with_recovery(
+        self,
+        ctx: TurnContext,
+        tools: list[dict[str, Any]] | None,
+        *,
+        think_override: bool | None = None,
+    ) -> tuple[str, str, list[dict[str, Any]], bool, str]:
+        """Call remote LLM and allow hooks (`on_request_error`) to recover and retry."""
+        for attempt in range(MAX_REQUEST_RETRIES + 1):
+            reply, thought, calls, ok, err_msg, interrupted, tb_text = self._call_remote_once(
+                tools,
+                think_override=think_override,
+            )
+            if ok:
+                return reply, thought, calls, True, ""
+            if interrupted:
+                return "", "", [], False, err_msg
+
+            recovered = False
+            if attempt < MAX_REQUEST_RETRIES:
+                for hook in self.hooks:
+                    if hook.on_request_error(ctx, err_msg, attempt):
+                        recovered = True
+                        break
+            if recovered:
+                continue
+
+            append_error_log("remote_call", err_msg, tb_text)
             self.ui.on_event(ErrorEvent(err_msg))
             return "", "", [], False, err_msg
 
-    def run_turn(self, user_input: str) -> str:
-        """Run a full user turn (including multimodal attachments and multi-step tool calls)."""
+        return "", "", [], False, t("stream.remote_error")
+
+    def _prepare_user_turn(self, user_input: str) -> TurnContext:
+        """Prepare attachments, append the user message, and build TurnContext."""
         self.session.ensure_current_date()
         attachments = self.session.pop_pending_attachments()
         if attachments:
@@ -106,23 +168,6 @@ class AgentEngine:
         if prompt_text:
             content_parts.append(prompt_text)
 
-        # Auto-compact older history before appending the new user turn so the
-        # incoming message and recent turns stay intact while avoiding 16K truncation.
-        chars_before = self.session.total_chars()
-        if chars_before >= auto_compact_threshold(config.CTX_SIZE):
-            compact_res = compact_session(self.session, self.ui, manual=False)
-            if compact_res.compacted:
-                self.ui.on_event(
-                    InfoEvent(
-                        t(
-                            "compact.auto_done",
-                            count=compact_res.compacted_messages,
-                            before=compact_res.before_chars,
-                            after=compact_res.after_chars,
-                        )
-                    )
-                )
-
         user_msg: dict[str, Any] = {"role": "user", "content": "\n\n".join(content_parts)}
         if image_atts:
             user_msg["images"] = [a.image_b64 for a in image_atts]
@@ -133,216 +178,278 @@ class AgentEngine:
             + (f"\n\n{user_input.strip()}" if user_input.strip() else "")
         ).strip() or prompt_text
 
-        chars = self.session.total_chars()
-        warn_threshold = max(12000, int(config.CTX_SIZE * 2.2))
-        if chars > warn_threshold:
-            self.ui.on_event(
-                WarningEvent(t("engine.ctx_warning", chars=chars, ctx_size=config.CTX_SIZE))
-            )
+        return TurnContext(
+            session=self.session,
+            ui=self.ui,
+            user_input=user_input,
+            log_user_text=log_user_text,
+            user_msg=user_msg,
+            attachments=attachments,
+        )
 
-        turn_ok = False
-        need_wrapup_summary = False
-        turn_start = time.monotonic()
-        turn_tool_events: list[str] = []
-        turn_thoughts: list[str] = []
-        final_answer = ""
-        last_error = ""
-        tool_step_count = 0
+    def run_turn(self, user_input: str) -> str:
+        """Run a full user turn across one or more model + tool execution steps."""
+        ctx = self._prepare_user_turn(user_input)
+        for hook in self.hooks:
+            hook.on_turn_start(ctx)
 
-        while True:
-            current_tools = self.session.registry.ollama_tools()
-            reply, thought_text, tool_calls, ok, err_msg = self._call_remote(current_tools or None)
-            if not ok:
-                last_error = err_msg
+        while not ctx.aborted and not ctx.need_wrapup_summary:
+            if not self._run_step(ctx):
                 break
 
-            turn_ok = True
-            clean_reply = THINK_BLOCK_RE.sub("", reply).strip()
+        if ctx.turn_ok and ctx.need_wrapup_summary and not ctx.final_answer:
+            self._run_wrapup_summary(ctx)
+
+        if not ctx.turn_ok:
+            # First step failed before producing any state: roll back user turn and restore attachments
+            if ctx.user_msg is not None and self.session.messages and self.session.messages[-1] is ctx.user_msg:
+                self.session.messages.pop()
+            if ctx.attachments:
+                self.session.pending_attachments[:0] = ctx.attachments
+                self.ui.on_event(AttachmentsChangedEvent(count=len(self.session.pending_attachments)))
+
+        for hook in self.hooks:
+            hook.on_turn_end(ctx)
+
+        return ctx.final_answer
+
+    def _run_step(self, ctx: TurnContext) -> bool:
+        """Execute a single Step (pre-step hooks -> model call -> tool batch -> post-step hooks).
+
+        Returns True to continue looping into the next step, False to finish the turn.
+        """
+        for hook in self.hooks:
+            hook.on_pre_step(ctx)
+
+        current_tools = self.session.registry.ollama_tools()
+        reply, thought_text, tool_calls, ok, err_msg = self._call_remote_with_recovery(
+            ctx,
+            current_tools or None,
+        )
+        if not ok:
+            ctx.last_error = err_msg
+            return False
+
+        ctx.turn_ok = True
+        clean_reply = THINK_BLOCK_RE.sub("", reply).strip()
+        if thought_text.strip():
+            self.session.thinking_history.append(thought_text.strip())
+            ctx.thoughts.append(thought_text.strip())
+
+        # Natural termination: finish once the model emits no tool calls
+        if not tool_calls:
+            if clean_reply:
+                self.session.messages.append({"role": "assistant", "content": clean_reply})
+                ctx.final_answer = clean_reply
+            elif thought_text.strip():
+                # Some thinking models omit </think> after long tool loops and leave content empty.
+                # Run one fast think=False finalization so the user gets a real reply and
+                # session.messages never stays dangling on a tool message.
+                reply2, _, _, ok2, err2 = self._call_remote_with_recovery(
+                    ctx,
+                    tools=None,
+                    think_override=False,
+                )
+                if ok2:
+                    clean2 = TOOL_CALL_TAG_RE.sub("", THINK_BLOCK_RE.sub("", reply2)).strip()
+                    if clean2:
+                        self.session.messages.append({"role": "assistant", "content": clean2})
+                        ctx.final_answer = clean2
+                elif err2:
+                    ctx.last_error = err2
+            return False
+
+        self.session.messages.append(
+            {
+                "role": "assistant",
+                "content": clean_reply,
+                "tool_calls": tool_calls,
+            }
+        )
+        aborted = self._execute_tool_batch(ctx, tool_calls)
+        if aborted:
+            ctx.aborted = True
+            return False
+
+        # Hot-reload LAI.md / AGENTS.md / MEMORY.md automatically if any tool modified them
+        self.session.ensure_current_date()
+        ctx.step += 1
+
+        for hook in self.hooks:
+            hook.on_post_step(ctx)
+
+        return not ctx.aborted and not ctx.need_wrapup_summary
+
+    def _run_wrapup_summary(self, ctx: TurnContext) -> None:
+        """Request one final tool-free wrap-up summary after the user chooses Summarize."""
+        self.session.messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "【系统提示】用户要求先停止继续调用工具。当前已禁用工具，"
+                    "请不要再尝试调用工具或输出任何 `<tool_call>` 标签；"
+                    "请直接根据上面已查到的信息，向用户简洁总结目前进展与结果。"
+                ),
+            }
+        )
+        reply, thought_text, _, ok, err_msg = self._call_remote_with_recovery(ctx, tools=None)
+        self.session.messages.pop()
+        if not ok and err_msg:
+            ctx.last_error = err_msg
+        if ok:
+            clean_reply = TOOL_CALL_TAG_RE.sub("", THINK_BLOCK_RE.sub("", reply)).strip()
             if thought_text.strip():
                 self.session.thinking_history.append(thought_text.strip())
-                turn_thoughts.append(thought_text.strip())
+                ctx.thoughts.append(thought_text.strip())
+            if clean_reply:
+                self.session.messages.append({"role": "assistant", "content": clean_reply})
+                ctx.final_answer = clean_reply
 
-            # Natural termination: finish once the model emits no tool calls
-            if not tool_calls:
-                if clean_reply:
-                    self.session.messages.append({"role": "assistant", "content": clean_reply})
-                    final_answer = clean_reply
-                elif thought_text.strip():
-                    # Some thinking models omit </think> after long tool loops and leave content empty.
-                    # Run one fast think=False finalization so the user gets a real reply and
-                    # session.messages never stays dangling on a tool message.
-                    reply2, _, _, ok2, err2 = self._call_remote(tools=None, think_override=False)
-                    if ok2:
-                        clean2 = TOOL_CALL_TAG_RE.sub("", THINK_BLOCK_RE.sub("", reply2)).strip()
-                        if clean2:
-                            self.session.messages.append({"role": "assistant", "content": clean2})
-                            final_answer = clean2
-                    elif err2:
-                        last_error = err2
-                break
-
-            self.session.messages.append(
-                {
-                    "role": "assistant",
-                    "content": clean_reply,
-                    "tool_calls": tool_calls,
-                }
-            )
-            aborted = self._execute_tool_calls(tool_calls, turn_tool_events)
-            if aborted:
-                break
-
-            tool_step_count += 1
-            if tool_step_count % STEP_CHECKPOINT == 0:
-                decision = self.ui.ask_user(
-                    t("engine.checkpoint_question", steps=tool_step_count),
-                    [
-                        t("engine.checkpoint_continue", step_batch=STEP_CHECKPOINT),
-                        t("engine.checkpoint_summarize"),
-                        t("engine.checkpoint_abort"),
-                    ],
-                    allow_custom=False,
-                )
-                if decision.get("cancelled") or decision.get("index") == 3:
-                    self.ui.on_event(InfoEvent(t("engine.aborted")))
-                    break
-                if decision.get("index") == 2:
-                    need_wrapup_summary = True
-                    break
-
-        if turn_ok and need_wrapup_summary and (not final_answer):
-            self.session.messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "【系统提示】用户要求先停止继续调用工具。当前已禁用工具，"
-                        "请不要再尝试调用工具或输出任何 `<tool_call>` 标签；"
-                        "请直接根据上面已查到的信息，向用户简洁总结目前进展与结果。"
-                    ),
-                }
-            )
-            reply, thought_text, _, ok, err_msg = self._call_remote(tools=None)
-            self.session.messages.pop()
-            if not ok and err_msg:
-                last_error = err_msg
-            if ok:
-                clean_reply = TOOL_CALL_TAG_RE.sub("", THINK_BLOCK_RE.sub("", reply)).strip()
-                if thought_text.strip():
-                    self.session.thinking_history.append(thought_text.strip())
-                    turn_thoughts.append(thought_text.strip())
-                if clean_reply:
-                    self.session.messages.append({"role": "assistant", "content": clean_reply})
-                    final_answer = clean_reply
-
-        if not turn_ok:
-            self.session.messages.pop()
-            if attachments:
-                self.session.pending_attachments[:0] = attachments
-                self.ui.on_event(AttachmentsChangedEvent(count=len(self.session.pending_attachments)))
-            if last_error:
-                try:
-                    append_daily_log(
-                        user_text=log_user_text,
-                        reply_text="",
-                        elapsed=time.monotonic() - turn_start,
-                        thought_text="\n\n".join(turn_thoughts),
-                        tool_events=turn_tool_events,
-                        assistant_name=self.session.assistant_name,
-                        error_text=last_error,
-                    )
-                except Exception as exc:
-                    self.ui.on_event(WarningEvent(t("engine.log_write_failed", exc=exc)))
-        elif final_answer or turn_tool_events or turn_thoughts:
+    def _parse_tool_call(self, call: dict[str, Any]) -> ToolCallContext:
+        fn = call.get("function", {})
+        fn_name = str(fn.get("name", ""))
+        fn_args = fn.get("arguments") or {}
+        if isinstance(fn_args, str):
             try:
-                append_daily_log(
-                    user_text=log_user_text,
-                    reply_text=final_answer or t("engine.log_turn_fallback"),
-                    elapsed=time.monotonic() - turn_start,
-                    thought_text="\n\n".join(turn_thoughts),
-                    tool_events=turn_tool_events,
-                    assistant_name=self.session.assistant_name,
-                    error_text=last_error if (not final_answer and last_error) else "",
-                )
-            except Exception as exc:
-                self.ui.on_event(WarningEvent(t("engine.log_write_failed", exc=exc)))
-            try:
-                self.session.save_state()
-            except Exception:
-                pass
+                fn_args = json.loads(fn_args)
+            except json.JSONDecodeError:
+                fn_args = {}
 
-        return final_answer
+        tool_spec = self.session.registry.get_tool(fn_name)
+        tool_label = self.session.registry.tool_display_name(fn_name, fn_args)
+        is_interactive = bool(tool_spec and tool_spec.interactive)
+        requires_confirm = tool_spec is None or tool_spec.requires_confirm
+        return ToolCallContext(
+            name=fn_name,
+            arguments=fn_args,
+            label=tool_label,
+            interactive=is_interactive,
+            requires_confirm=requires_confirm,
+        )
 
-    def _execute_tool_calls(
+    def _execute_tool_batch(
         self,
+        ctx: TurnContext,
         tool_calls: list[dict[str, Any]],
-        turn_tool_events: list[str],
     ) -> bool:
-        for call in tool_calls:
-            fn = call.get("function", {})
-            fn_name = str(fn.get("name", ""))
-            fn_args = fn.get("arguments") or {}
-            if isinstance(fn_args, str):
-                try:
-                    fn_args = json.loads(fn_args)
-                except json.JSONDecodeError:
-                    fn_args = {}
+        """Run pre-execute hooks sequentially, execute approved non-interactive tools in parallel,
+        and apply post-execute hooks in original call order.
+        """
+        parsed_calls = [self._parse_tool_call(raw) for raw in tool_calls]
 
-            tool_spec = self.session.registry.get_tool(fn_name)
-            tool_label = self.session.registry.tool_display_name(fn_name, fn_args)
-            args_pretty = json.dumps(fn_args, ensure_ascii=False)
-            is_interactive = bool(tool_spec and tool_spec.interactive)
-
+        # Phase 1: Announce tool starts and run pre-execute hooks (e.g. confirmation prompts) sequentially
+        for call_ctx in parsed_calls:
             self.ui.on_event(
                 ToolStartEvent(
-                    name=fn_name,
-                    arguments=fn_args,
-                    interactive=is_interactive,
-                    label=tool_label,
+                    name=call_ctx.name,
+                    arguments=call_ctx.arguments,
+                    interactive=call_ctx.interactive,
+                    label=call_ctx.label,
                 )
             )
+            for hook in self.hooks:
+                hook.on_tool_pre_execute(ctx, call_ctx)
 
-            need_confirm = (
-                tool_spec is None or tool_spec.requires_confirm
-            ) and (not self.session.always_allow_tools)
-            approved = True
-            if need_confirm:
-                choice = self.ui.confirm_tool(fn_name, fn_args, label=tool_label)
-                if choice == "always":
-                    self.session.always_allow_tools = True
-                    approved = True
-                else:
-                    approved = choice == "allow"
+        # Phase 2: Execute approved non-interactive tools.
+        # Only run in parallel when every call in the batch is a safe read-only tool
+        # (requires_confirm=False, non-interactive, and not `load_skill` which mutates registry state).
+        raw_outputs: list[str | None] = [None] * len(parsed_calls)
+        non_interactive_indices = [
+            idx
+            for idx, c in enumerate(parsed_calls)
+            if c.approved and not c.interactive
+        ]
+        can_parallel = (
+            self.max_parallel_tools > 1
+            and len(non_interactive_indices) > 1
+            and all(
+                not c.requires_confirm and not c.interactive and c.name != "load_skill"
+                for c in parsed_calls
+            )
+        )
 
-            if approved:
-                if is_interactive:
-                    tool_output = self.session.registry.execute(fn_name, fn_args)
+        if can_parallel:
+            workers = min(self.max_parallel_tools, len(non_interactive_indices))
+            labels = ", ".join(parsed_calls[i].label for i in non_interactive_indices[:3])
+            if len(non_interactive_indices) > 3:
+                labels += f" (+{len(non_interactive_indices) - 3})"
+
+            def _run_parallel() -> dict[int, str]:
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="lai-tool") as pool:
+                    futures = {
+                        idx: pool.submit(
+                            self.session.registry.execute,
+                            parsed_calls[idx].name,
+                            parsed_calls[idx].arguments,
+                        )
+                        for idx in non_interactive_indices
+                    }
+                    return {idx: fut.result() for idx, fut in futures.items()}
+
+            results_map = self.ui.run_with_progress(
+                t("engine.running_tool", name=labels),
+                _run_parallel,
+            )
+            for idx, out in results_map.items():
+                raw_outputs[idx] = out
+        else:
+            for idx in non_interactive_indices:
+                c = parsed_calls[idx]
+                raw_outputs[idx] = self.ui.run_with_progress(
+                    t("engine.running_tool", name=c.label),
+                    lambda n=c.name, a=c.arguments: self.session.registry.execute(n, a),
+                )
+
+        # Phase 3: Run interactive tools sequentially, invoke post-execute hooks, and record messages in order
+        for idx, call_ctx in enumerate(parsed_calls):
+            args_pretty = json.dumps(call_ctx.arguments, ensure_ascii=False)
+            if call_ctx.approved:
+                if call_ctx.interactive:
+                    tool_output = self.session.registry.execute(call_ctx.name, call_ctx.arguments)
                 else:
-                    tool_output = self.ui.run_with_progress(
-                        t("engine.running_tool", name=tool_label),
-                        lambda n=fn_name, a=fn_args: self.session.registry.execute(n, a),
+                    tool_output = raw_outputs[idx] or ""
+
+                for hook in self.hooks:
+                    tool_output = hook.on_tool_post_execute(ctx, call_ctx, tool_output)
+
+                if not call_ctx.interactive and not call_ctx.result_event_emitted:
+                    self.ui.on_event(
+                        ToolResultEvent(
+                            name=call_ctx.name,
+                            output=tool_output,
+                            approved=True,
+                            interactive=False,
+                        )
                     )
-                    tool_output = self._handle_export_if_needed(fn_name, tool_output)
-                    # Hot-reload LAI.md / AGENTS.md / MEMORY.md automatically if any tool modified them
-                    self.session.ensure_current_date()
-                turn_tool_events.append(
-                    t("engine.tool_log_returned", name=fn_name, args=args_pretty, chars=len(tool_output))
+                    call_ctx.result_event_emitted = True
+
+                ctx.tool_events.append(
+                    t("engine.tool_log_returned", name=call_ctx.name, args=args_pretty, chars=len(tool_output))
                 )
             else:
-                tool_output = json.dumps({"error": t("engine.tool_denied_error")}, ensure_ascii=False)
-                self.ui.on_event(ToolResultEvent(name=fn_name, output=tool_output, approved=False, interactive=is_interactive))
-                turn_tool_events.append(
-                    t("engine.tool_log_denied", name=fn_name, args=args_pretty)
+                reason = call_ctx.deny_reason or t("engine.tool_denied_error")
+                tool_output = json.dumps({"error": reason}, ensure_ascii=False)
+                self.ui.on_event(
+                    ToolResultEvent(
+                        name=call_ctx.name,
+                        output=tool_output,
+                        approved=False,
+                        interactive=call_ctx.interactive,
+                    )
+                )
+                ctx.tool_events.append(
+                    t("engine.tool_log_denied", name=call_ctx.name, args=args_pretty)
                 )
 
             self.session.messages.append(
                 {
                     "role": "tool",
-                    "tool_name": fn_name,
+                    "tool_name": call_ctx.name,
                     "content": tool_output,
                 }
             )
 
-            if is_interactive:
+            if call_ctx.interactive and call_ctx.approved:
                 try:
                     parsed = json.loads(tool_output)
                     if isinstance(parsed, dict) and (
@@ -351,35 +458,5 @@ class AgentEngine:
                         return True
                 except Exception:
                     pass
+
         return False
-
-    def _handle_export_if_needed(self, fn_name: str, tool_output: str) -> str:
-        """Emit ExportReadyEvent generically whenever a tool returns `status='exported'` with a local file path."""
-        try:
-            parsed = json.loads(tool_output)
-            if isinstance(parsed, dict) and parsed.get("status") == "exported" and parsed.get("file"):
-                exp_path = Path(str(parsed["file"]))
-                if exp_path.is_file():
-                    self.session.last_exported_file = exp_path
-                    self.ui.on_event(
-                        ExportReadyEvent(
-                            file_path=exp_path,
-                            filename=str(parsed.get("filename", exp_path.name)),
-                            row_count=parsed.get("row_count"),
-                        )
-                    )
-                    return json.dumps(
-                        {
-                            "status": "exported",
-                            "filename": parsed.get("filename", exp_path.name),
-                            "columns": parsed.get("columns", []),
-                            "row_count": parsed.get("row_count", 0),
-                            "note": "前端已展示打开/下载操作，回复用户时只需提及文件名与导出行数，不要输出本地路径。",
-                        },
-                        ensure_ascii=False,
-                    )
-        except Exception:
-            pass
-
-        self.ui.on_event(ToolResultEvent(name=fn_name, output=tool_output, approved=True, interactive=False))
-        return tool_output

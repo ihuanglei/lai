@@ -1,7 +1,7 @@
 ---
 name: scheduler
 title: 定时提醒与任务调度
-description: 在全局 ~/.lai/schedules.json 中创建与管理一次性提醒、每日或工作日定时任务，到点自动推送到飞书等聊天工具
+description: 在本地 .lai/schedules.json 中创建与管理一次性提醒、每日或工作日定时任务，到点自动推送到飞书等聊天工具
 entry: scripts/scheduler_tools.py
 enabled: true
 confirm: false

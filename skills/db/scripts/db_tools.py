@@ -146,12 +146,6 @@ def connect_db(db_url: str) -> tuple[str, Any]:
     raise ValueError(f"暂不支持的数据库协议: {scheme}（支持 sqlite / mysql / postgresql）")
 
 
-# Backward-compatible internal aliases
-_get_db_url = get_db_url
-_validate_readonly_sql = validate_readonly_sql
-_connect = connect_db
-
-
 def _run_fetch(sql: str, max_rows: int = 50, conn_alias: str = "") -> dict[str, Any]:
     db_url = get_db_url(conn_alias)
     kind, conn = connect_db(db_url)

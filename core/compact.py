@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import traceback
 from dataclasses import dataclass
 from typing import Any
@@ -30,8 +31,28 @@ class CompactResult:
     compacted_messages: int = 0
     kept_messages: int = 0
     summary: str = ""
+    elapsed_sec: float = 0.0
     reason: str = "ok"
     error: str = ""
+
+
+def format_compact_size(chars: int) -> str:
+    """Format a character count compactly (e.g. 850 -> '850', 23700 -> '23.7k')."""
+    if chars >= 1000:
+        return f"{chars / 1000:.1f}k"
+    return str(chars)
+
+
+def format_compact_duration(seconds: float) -> str:
+    """Format compaction elapsed time (e.g. 3.2 -> '3.2s', 34.4 -> '34s', 75 -> '1m 15s')."""
+    sec = max(0.0, float(seconds))
+    if sec < 10.0:
+        return f"{sec:.1f}s"
+    rounded = int(round(sec))
+    if rounded < 60:
+        return f"{rounded}s"
+    mins, rem = divmod(rounded, 60)
+    return f"{mins}m {rem}s"
 
 
 def auto_compact_threshold(ctx_size: int | None = None) -> int:
@@ -254,6 +275,7 @@ def compact_session(
         )
 
     prompt_messages = build_compaction_messages(old_msgs, focus=focus)
+    started = time.monotonic()
     try:
         summary = _collect_summary_from_pipe(session, ui, prompt_messages)
     except Exception as exc:
@@ -264,16 +286,19 @@ def compact_session(
             before_chars=before_chars,
             after_chars=before_chars,
             kept_messages=len(recent_msgs),
+            elapsed_sec=time.monotonic() - started,
             reason="error",
             error=err_msg,
         )
 
+    elapsed_sec = time.monotonic() - started
     if not summary:
         return CompactResult(
             compacted=False,
             before_chars=before_chars,
             after_chars=before_chars,
             kept_messages=len(recent_msgs),
+            elapsed_sec=elapsed_sec,
             reason="error",
             error=t("compact.empty_summary"),
         )
@@ -308,5 +333,6 @@ def compact_session(
         compacted_messages=len(old_msgs),
         kept_messages=len(recent_msgs),
         summary=summary,
+        elapsed_sec=elapsed_sec,
         reason="ok",
     )

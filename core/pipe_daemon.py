@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +31,7 @@ _DEFAULT_TIMEOUT = 15.0
 
 
 @contextlib.contextmanager
-def _daemon_start_lock(session: str) -> Iterator[None]:
+def _daemon_start_lock(session: str) -> Generator[None, None, None]:
     """Cross-process file lock preventing concurrent clients from spawning duplicate daemons."""
     safe = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in (session or "lai"))
     lock_path = get_workspace_dir() / f"pipe_{safe}.lock"
@@ -147,8 +147,8 @@ def ping_daemon(info: dict[str, Any], *, connect_remote: bool = False, timeout: 
                 "timeout": timeout,
             }
             sock.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-            rfile = sock.makefile("r", encoding="utf-8", errors="replace")
-            line = rfile.readline()
+            with sock.makefile("r", encoding="utf-8", errors="replace") as rfile:
+                line = rfile.readline()
             if not line:
                 return None
             resp = json.loads(line)
@@ -176,8 +176,8 @@ def daemon_rpc(
             sock.settimeout(timeout)
             payload = {"auth": info["token"], **req}
             sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-            rfile = sock.makefile("r", encoding="utf-8", errors="replace")
-            line = rfile.readline()
+            with sock.makefile("r", encoding="utf-8", errors="replace") as rfile:
+                line = rfile.readline()
             if not line:
                 return None
             resp = json.loads(line)
@@ -393,9 +393,20 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             },
             self.scheduler.status(),
         ]
+        seen: set[str] = set()
         with self.services_lock:
-            for svc in self._connector_services.values():
+            for key, svc in self._connector_services.items():
                 items.append(svc.status())
+                seen.add(key)
+        try:
+            mgr = importlib.import_module("connectors.manager")
+            for spec in mgr.list_connectors():
+                key = f"connector:{spec.name}"
+                if key not in seen:
+                    items.append({"name": key, "running": False, "last_error": ""})
+                    seen.add(key)
+        except Exception:
+            pass
         return items
 
     def start_service(self, name: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -670,7 +681,7 @@ def ensure_pipe_daemon(
 
 
 def stop_pipe_daemon(session: str) -> bool:
-    """Gracefully stop the shared local pipe daemon for `session` if running."""
+    """Gracefully stop the shared local pipe daemon for `session` and wait for exit."""
     info = read_daemon_info(session)
     if not info:
         return False
@@ -686,6 +697,27 @@ def stop_pipe_daemon(session: str) -> bool:
                 os.kill(pid, 15)
             except OSError:
                 pass
+
+    # Wait for the old daemon (and its child `colab ssh` process) to terminate so
+    # an immediate restart does not collide with an already-active Colab SSH session.
+    if pid > 0 and pid != os.getpid():
+        deadline = time.monotonic() + 4.0
+        sent_term = False
+        while is_pid_alive(pid) and time.monotonic() < deadline:
+            if not sent_term and time.monotonic() > deadline - 1.5:
+                sent_term = True
+                try:
+                    os.kill(pid, 15)
+                except OSError:
+                    break
+            time.sleep(0.08)
+        if is_pid_alive(pid):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+            time.sleep(0.1)
+
     _remove_daemon_info(session)
     return True
 

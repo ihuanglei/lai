@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from core.events import (
     AttachmentsChangedEvent,
     ClearViewEvent,
+    DividerEvent,
     ErrorEvent,
     ExportReadyEvent,
     InfoEvent,
@@ -75,9 +76,16 @@ class TextualUIAdapter(UIAdapter):
                 return
             self._call_ui(self._app.finish_tool_call, event.name, event.output, event.approved)
         elif isinstance(event, ExportReadyEvent):
-            self._call_ui(self._app.append_export_card, event.file_path, event.row_count)
+            self._call_ui(
+                self._app.append_export_card,
+                event.file_path,
+                event.row_count,
+                event.tool_name,
+            )
         elif isinstance(event, PanelEvent):
-            self._call_ui(self._app.append_panel_card, event.title, event.body, event.markdown)
+            self._call_ui(self._app.append_panel_card, event.title, event.body, event.markdown, event.markup)
+        elif isinstance(event, DividerEvent):
+            self._call_ui(self._app.append_divider_banner, event.title, event.subtitle)
         elif isinstance(event, ThinkingEvent):
             self._call_ui(self._app.append_thinking_card, event.title, event.content, False)
         elif isinstance(event, ClearViewEvent):
@@ -177,11 +185,6 @@ class TextualUIAdapter(UIAdapter):
                 elif etype == "tool_calls":
                     tool_calls.extend(ev.get("calls") or [])
                 elif etype == "error":
-                    self._call_ui(
-                        self._app.append_status_line,
-                        f"✖ {ev.get('message', t('stream.remote_error'))}",
-                        "event-err",
-                    )
                     return "", "", [], False
                 elif etype == "done":
                     break

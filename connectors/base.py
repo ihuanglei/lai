@@ -16,6 +16,7 @@ from typing import Any, TypeVar
 from core.commands import commands
 from core.engine import AgentEngine
 from core.events import (
+    DividerEvent,
     ErrorEvent,
     ExportReadyEvent,
     InfoEvent,
@@ -70,6 +71,7 @@ class ConnectorSpec:
     description: str
     required_module: str = ""
     install_pkg: str = ""
+    log_tags: tuple[str, ...] = ()
     secret_fields: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -143,6 +145,10 @@ class ChannelUIAdapter(UIAdapter):
             title = strip_rich_markup(event.title).strip()
             body = strip_rich_markup(event.body).strip()
             self.notices.append(f"**{title}**\n{body}" if title else body)
+        elif isinstance(event, DividerEvent):
+            title = strip_rich_markup(event.title).strip()
+            subtitle = strip_rich_markup(event.subtitle).strip()
+            self.notices.append(f"— {title} —\n{subtitle}" if subtitle else f"— {title} —")
         elif isinstance(event, ThinkingEvent):
             title = strip_rich_markup(event.title).strip()
             self.notices.append(f"**{title}**\n{event.content.strip()}")
@@ -181,8 +187,6 @@ class ChannelUIAdapter(UIAdapter):
             elif t_ev == "tool_calls":
                 calls.extend(ev.get("calls") or [])
             elif t_ev == "error":
-                msg = str(ev.get("message", "Remote inference error"))
-                self.notices.append(f"❌ {msg}")
                 return "", "", [], False
             elif t_ev == "done":
                 break

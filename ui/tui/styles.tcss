@@ -242,6 +242,43 @@ Screen {
     color: $red;
 }
 
+.divider-banner {
+    width: 100%;
+    max-width: 104;
+    height: auto;
+    margin: 1 0;
+    background: transparent;
+}
+
+.divider-row {
+    width: 100%;
+    height: 1;
+    background: transparent;
+}
+
+.divider-line {
+    width: 1fr;
+    height: 1;
+    margin: 0;
+    color: $border;
+    background: transparent;
+}
+
+.divider-title {
+    width: auto;
+    height: 1;
+    color: $text-muted;
+    background: transparent;
+}
+
+.divider-subtitle {
+    width: 100%;
+    height: auto;
+    text-align: center;
+    color: $text-dim;
+    background: transparent;
+}
+
 .tool-card {
     width: 100%;
     max-width: 104;

@@ -259,7 +259,7 @@ class LaiTuiApp(App[None]):
         self._progress_seq: int = 0
         self._spinner_idx: int = 0
         self._spinner_timer: Timer | None = None
-        self._active_tool: dict[str, Any] | None = None
+        self._active_tools: list[dict[str, Any]] = []
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="chat-scroll")
@@ -534,16 +534,16 @@ class LaiTuiApp(App[None]):
         frame = _SPINNER_FRAMES[self._spinner_idx]
         if self._progress_stack:
             self.query_one("#progress-bar", Static).update(self._format_progress_text(frame))
-        if self._active_tool is not None:
-            box: Collapsible = self._active_tool["box"]
-            box.title = f"{frame} {t('tui.tool.running', name=self._active_tool['label'])}"
+        for active in self._active_tools:
+            box: Collapsible = active["box"]
+            box.title = f"{frame} {t('tui.tool.running', name=active['label'])}"
 
     def _ensure_spinner_running(self) -> None:
         if self._spinner_timer is None:
             self._spinner_timer = self.set_interval(0.09, self._tick_spinner)
 
     def _stop_spinner_if_idle(self) -> None:
-        if not self._progress_stack and self._active_tool is None and self._spinner_timer is not None:
+        if not self._progress_stack and not self._active_tools and self._spinner_timer is not None:
             self._spinner_timer.stop()
             self._spinner_timer = None
 
@@ -571,6 +571,20 @@ class LaiTuiApp(App[None]):
         scroll.mount(Static(message, classes=css_class, markup=False))
         self._scroll_if_near_bottom()
 
+    def append_divider_banner(self, title: str, subtitle: str = "") -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        row = Horizontal(
+            Rule(line_style="solid", classes="divider-line"),
+            Static(f" {title} ", classes="divider-title", markup=False),
+            Rule(line_style="solid", classes="divider-line"),
+            classes="divider-row",
+        )
+        children: list[Any] = [row]
+        if subtitle:
+            children.append(Static(subtitle, classes="divider-subtitle", markup=False))
+        scroll.mount(Vertical(*children, classes="divider-banner"))
+        self._scroll_if_near_bottom()
+
     def append_tool_start(self, name: str, arguments: dict[str, Any], label: str = "") -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         frame = _SPINNER_FRAMES[self._spinner_idx]
@@ -583,19 +597,29 @@ class LaiTuiApp(App[None]):
             classes="tool-card",
         )
         scroll.mount(box)
-        self._active_tool = {
-            "name": name,
-            "label": display_label,
-            "arguments": arguments,
-            "box": box,
-            "body": body,
-        }
+        self._active_tools.append(
+            {
+                "name": name,
+                "label": display_label,
+                "arguments": arguments,
+                "box": box,
+                "body": body,
+            }
+        )
         self._ensure_spinner_running()
         self._scroll_if_near_bottom()
 
+    def _pop_active_tool(self, name: str = "") -> dict[str, Any] | None:
+        if not self._active_tools:
+            return None
+        if name:
+            for idx, item in enumerate(self._active_tools):
+                if item["name"] == name:
+                    return self._active_tools.pop(idx)
+        return self._active_tools.pop(0)
+
     def finish_tool_call(self, name: str, output: str, approved: bool) -> None:
-        active = self._active_tool
-        self._active_tool = None
+        active = self._pop_active_tool(name)
         self._stop_spinner_if_idle()
         if active is None:
             if not approved:
@@ -614,9 +638,11 @@ class LaiTuiApp(App[None]):
             body.update(_format_tool_payload(name, active["arguments"], denied=True))
         self._scroll_if_near_bottom()
 
-    def append_panel_card(self, title: str, body: str, markdown: bool = False) -> None:
+    def append_panel_card(
+        self, title: str, body: str, markdown: bool = False, markup: bool = False
+    ) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        body_widget: Markdown | Static = Markdown(body) if markdown else Static(body, markup=False)
+        body_widget: Markdown | Static = Markdown(body) if markdown else Static(body, markup=markup)
         card = Vertical(Static(title, classes="panel-title"), body_widget, classes="panel-card")
         scroll.mount(card)
         self._scroll_if_near_bottom(force=True)
@@ -627,10 +653,11 @@ class LaiTuiApp(App[None]):
         scroll.mount(Collapsible(body, title=title, collapsed=collapsed, classes="thinking-box"))
         self._scroll_if_near_bottom(force=True)
 
-    def append_export_card(self, file_path: Path, row_count: int | None = None) -> None:
-        if self._active_tool is not None:
-            active = self._active_tool
-            self._active_tool = None
+    def append_export_card(
+        self, file_path: Path, row_count: int | None = None, tool_name: str = ""
+    ) -> None:
+        active = self._pop_active_tool(tool_name)
+        if active is not None:
             self._stop_spinner_if_idle()
             active["box"].add_class("-done")
             active["box"].title = t(
@@ -641,7 +668,7 @@ class LaiTuiApp(App[None]):
         self._scroll_if_near_bottom(force=True)
 
     async def clear_chat_view(self) -> None:
-        self._active_tool = None
+        self._active_tools.clear()
         self._stop_spinner_if_idle()
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         await scroll.remove_children()

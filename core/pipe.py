@@ -122,15 +122,19 @@ class PersistentColabPipe:
             self._cleanup_proc(intentional=False)
             self._closed_intentionally = False
 
-            def _do_connect() -> None:
-                cmd = [
-                    "colab",
-                    "ssh",
-                    "-s",
-                    self.session,
-                    "--",
-                    f"python3 -u {self.remote_dir}/infer.py --stdio",
-                ]
+            def _attempt_ssh(*, force: bool, attempt_timeout: float | None) -> str | None:
+                """Try one `colab ssh` connection. Returns `None` on ready, or stderr text on 429 retry."""
+                cmd = ["colab", "ssh"]
+                if force:
+                    cmd.append("--force")
+                cmd.extend(
+                    [
+                        "-s",
+                        self.session,
+                        "--",
+                        f"python3 -u {self.remote_dir}/infer.py --stdio",
+                    ]
+                )
                 popen_kwargs: dict[str, Any] = {
                     "stdin": subprocess.PIPE,
                     "stdout": subprocess.PIPE,
@@ -157,8 +161,8 @@ class PersistentColabPipe:
                     self._kill_proc_group(proc)
 
                 timer: threading.Timer | None = None
-                if timeout is not None and timeout > 0:
-                    timer = threading.Timer(timeout, _on_timeout)
+                if attempt_timeout is not None and attempt_timeout > 0:
+                    timer = threading.Timer(attempt_timeout, _on_timeout)
                     timer.daemon = True
                     timer.start()
 
@@ -185,6 +189,16 @@ class PersistentColabPipe:
                                         remote_dir=self.remote_dir,
                                     )
                                 )
+                            if (
+                                not force
+                                and err
+                                and (
+                                    "Already-active SSH session" in err
+                                    or "HTTP 429" in err
+                                    or "--force" in err
+                                )
+                            ):
+                                return err
                             raise RuntimeError(
                                 t("pipe.connect_failed", err=err or t("pipe.unexpected_close"))
                             )
@@ -198,13 +212,25 @@ class PersistentColabPipe:
                         if ev.get("type") == "ready":
                             self.remote_model = str(ev.get("model", ""))
                             self.remote_gpu = str(ev.get("gpu", ""))
-                            return
+                            return None
                         if ev.get("type") == "error":
                             self._cleanup_proc(intentional=False)
                             raise RuntimeError(ev.get("message", t("pipe.startup_error")))
                 finally:
                     if timer is not None:
                         timer.cancel()
+
+            def _do_connect() -> None:
+                started = time.monotonic()
+                retry_err = _attempt_ssh(force=False, attempt_timeout=timeout)
+                if retry_err is not None:
+                    time.sleep(0.5)
+                    remaining = (
+                        max(5.0, timeout - (time.monotonic() - started))
+                        if (timeout is not None and timeout > 0)
+                        else timeout
+                    )
+                    _attempt_ssh(force=True, attempt_timeout=remaining)
 
             progress_runner(t("pipe.connecting", session=self.session), _do_connect)
 
@@ -288,21 +314,21 @@ class PersistentColabPipe:
                 with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=15.0) as sock:
                     sock.settimeout(None)
                     sock.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-                    rfile = sock.makefile("r", encoding="utf-8", errors="replace")
-                    for line in rfile:
-                        if self._closed_intentionally:
-                            return
-                        line = line.strip()
-                        if not line.startswith("{"):
-                            continue
-                        try:
-                            ev = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        got_any = True
-                        yield ev
-                        if ev.get("type") in ("done", "error", "status"):
-                            return
+                    with sock.makefile("r", encoding="utf-8", errors="replace") as rfile:
+                        for line in rfile:
+                            if self._closed_intentionally:
+                                return
+                            line = line.strip()
+                            if not line.startswith("{"):
+                                continue
+                            try:
+                                ev = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            got_any = True
+                            yield ev
+                            if ev.get("type") in ("done", "error", "status"):
+                                return
                     if not got_any:
                         raise ConnectionError(t("pipe.disconnected"))
                     return
