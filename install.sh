@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/ihuanglei/lai/main/install.sh | bash
 #
 # Optional environment overrides:
-#   LAI_HOME      Install directory (default: ~/.lai-app)
+#   LAI_HOME      Install directory (default: ./lai, or current dir if already inside a LAI repo)
 #   LAI_BIN_DIR   Bin directory for `lai` command (default: ~/.local/bin)
 #   LAI_REPO_URL  Git repository URL (default: https://github.com/ihuanglei/lai.git)
 #   LAI_BRANCH    Git branch to track (default: main)
@@ -13,7 +13,13 @@ set -euo pipefail
 
 REPO_URL="${LAI_REPO_URL:-https://github.com/ihuanglei/lai.git}"
 BRANCH="${LAI_BRANCH:-main}"
-INSTALL_DIR="${LAI_HOME:-$HOME/.lai-app}"
+if [[ -n "${LAI_HOME:-}" ]]; then
+  INSTALL_DIR="${LAI_HOME}"
+elif [[ -d "${PWD}/.git" && -f "${PWD}/lai.sh" ]]; then
+  INSTALL_DIR="${PWD}"
+else
+  INSTALL_DIR="${PWD}/lai"
+fi
 BIN_DIR="${LAI_BIN_DIR:-$HOME/.local/bin}"
 
 info() { printf '\033[1;34m[lai]\033[0m %s\n' "$*"; }

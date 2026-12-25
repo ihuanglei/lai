@@ -3,7 +3,7 @@
 #   irm https://raw.githubusercontent.com/ihuanglei/lai/main/install.ps1 | iex
 #
 # Optional environment overrides:
-#   $env:LAI_HOME      Install directory (default: $env:USERPROFILE\.lai-app)
+#   $env:LAI_HOME      Install directory (default: .\lai, or current dir if already inside a LAI repo)
 #   $env:LAI_BIN_DIR   Bin directory for `lai` command (default: $env:USERPROFILE\.local\bin)
 #   $env:LAI_REPO_URL  Git repository URL (default: https://github.com/ihuanglei/lai.git)
 #   $env:LAI_BRANCH    Git branch to track (default: main)
@@ -12,7 +12,14 @@ $ErrorActionPreference = "Stop"
 
 $RepoUrl = if ($env:LAI_REPO_URL) { $env:LAI_REPO_URL } else { "https://github.com/ihuanglei/lai.git" }
 $Branch = if ($env:LAI_BRANCH) { $env:LAI_BRANCH } else { "main" }
-$InstallDir = if ($env:LAI_HOME) { $env:LAI_HOME } else { Join-Path $env:USERPROFILE ".lai-app" }
+$Cwd = (Get-Location).Path
+if ($env:LAI_HOME) {
+    $InstallDir = $env:LAI_HOME
+} elseif ((Test-Path (Join-Path $Cwd ".git")) -and (Test-Path (Join-Path $Cwd "lai.ps1"))) {
+    $InstallDir = $Cwd
+} else {
+    $InstallDir = Join-Path $Cwd "lai"
+}
 $BinDir = if ($env:LAI_BIN_DIR) { $env:LAI_BIN_DIR } else { Join-Path $env:USERPROFILE ".local\bin" }
 
 function Write-Info([string]$Msg) { Write-Host "[lai] $Msg" -ForegroundColor Cyan }
