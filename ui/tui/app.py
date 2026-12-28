@@ -74,7 +74,7 @@ class LaiTuiApp(App[None]):
         Binding("ctrl+x", "clear_attachments", "Clear Attachments", show=False, priority=True),
         Binding("ctrl+d", "quit_app", "Quit", show=False, priority=True),
         Binding("ctrl+c", "handle_ctrl_c", "Interrupt", show=False, priority=True),
-        Binding("escape", "dismiss_suggest", "Close Menu", show=False),
+        Binding("escape", "dismiss_suggest", "Close Menu / Cancel", show=False, priority=True),
     ]
 
     def __init__(
@@ -91,7 +91,11 @@ class LaiTuiApp(App[None]):
         self._auto_connect = auto_connect
         self._continue_session = continue_session
         self._check_updates = check_updates
-        self._conn_state: str = "connecting" if auto_connect else "idle"
+        self._conn_state: str = (
+            "connecting"
+            if (auto_connect and session.has_active_model)
+            else ("unconfigured" if not session.has_active_model else "idle")
+        )
         self._unmounted = False
         self.ui_thread_id: int = threading.get_ident()
         self.ui_adapter = TextualUIAdapter(self)
@@ -111,6 +115,11 @@ class LaiTuiApp(App[None]):
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="chat-scroll")
         yield Static("", id="progress-bar")
+        with Vertical(id="transient-drawer"):
+            with Horizontal(id="drawer-header"):
+                yield Static("", id="drawer-title")
+                yield Static(t("tui.drawer.close_hint"), id="drawer-close-hint")
+            yield VerticalScroll(id="drawer-scroll")
         yield OptionList(id="cmd-suggest")
         with Vertical(id="composer-dock"):
             yield Static("", id="attachment-bar")
@@ -122,6 +131,7 @@ class LaiTuiApp(App[None]):
     async def on_mount(self) -> None:
         self.ui_thread_id = threading.get_ident()
         self.query_one("#chat-scroll", VerticalScroll).can_focus = False
+        self.query_one("#drawer-scroll", VerticalScroll).can_focus = False
         await self._mount_welcome_hero()
         self.refresh_localized_chrome()
         if self._continue_session:
@@ -145,7 +155,12 @@ class LaiTuiApp(App[None]):
         self._focus_input()
         self.call_after_refresh(self._focus_input)
         if self._auto_connect:
-            self._start_startup_probe()
+            if self.session.has_active_model:
+                self._start_startup_probe()
+            else:
+                self._conn_state = "unconfigured"
+                self.refresh_status_bar()
+                self.append_status_line(t("app.no_model_hint"), "event-info")
             if self._check_updates:
                 self._start_update_check()
 
@@ -226,21 +241,25 @@ class LaiTuiApp(App[None]):
         self.session.close()
 
     def _welcome_hero_info(self) -> str:
-        pipe = self.session.remote_pipe
-        connected = self._conn_state == "connected"
-        if pipe is not None:
-            session_tag = pipe.display_label(connected=connected)
-            model_display = pipe.display_model(connected=True) if connected else ""
+        if not self.session.has_active_model:
+            session_tag = t("hero.no_model_label")
+            model_line = t("hero.no_model_hint")
         else:
-            session_tag = self.session.active_backend_short_name
-            model_display = ""
+            pipe = self.session.remote_pipe
+            connected = self._conn_state == "connected"
+            if pipe is not None:
+                session_tag = pipe.display_label(connected=connected)
+                model_display = pipe.display_model(connected=True) if connected else ""
+            else:
+                session_tag = self.session.active_backend_short_name
+                model_display = ""
 
-        if connected:
-            model_line = model_display or t("hero.model_offline")
-        elif self._conn_state == "connecting":
-            model_line = t("hero.model_pending")
-        else:
-            model_line = t("hero.model_offline")
+            if connected:
+                model_line = model_display or t("hero.model_offline")
+            elif self._conn_state == "connecting":
+                model_line = t("hero.model_pending")
+            else:
+                model_line = t("hero.model_offline")
 
         lines = [
             f"[bold #7aa2f7]LAI {__version__}[/bold #7aa2f7]",
@@ -266,6 +285,8 @@ class LaiTuiApp(App[None]):
     def refresh_localized_chrome(self) -> None:
         if self.query("#hero-info"):
             self.query_one("#hero-info", Static).update(self._welcome_hero_info())
+        if self.query("#drawer-close-hint"):
+            self.query_one("#drawer-close-hint", Static).update(t("tui.drawer.close_hint"))
         self.query_one("#chat-input", ChatComposer).placeholder = t("app.placeholder")
         self.refresh_attachment_bar()
         self.refresh_status_bar()
@@ -327,9 +348,11 @@ class LaiTuiApp(App[None]):
 
     def refresh_status_bar(self) -> None:
         pipe = self.session.remote_pipe
-        if pipe is not None and pipe.is_alive():
+        if not self.session.has_active_model:
+            self._conn_state = "unconfigured"
+        elif pipe is not None and pipe.is_alive():
             self._conn_state = "connected"
-        elif self._conn_state == "connected" or (
+        elif self._conn_state in ("connected", "unconfigured") or (
             self._conn_state == "connecting" and pipe is not None and pipe.is_closed
         ):
             self._conn_state = "offline"
@@ -365,6 +388,9 @@ class LaiTuiApp(App[None]):
             bar.append(" · ")
         elif self._conn_state == "connecting":
             bar.append(t("app.conn_connecting", name=backend_name), style="#e0af68")
+            bar.append(" · ")
+        elif self._conn_state == "unconfigured":
+            bar.append(f"○ {backend_name}", style="#e0af68")
             bar.append(" · ")
         elif self._conn_state == "offline":
             bar.append(t("app.conn_offline", name=backend_name), style="#f7768e")
@@ -508,9 +534,43 @@ class LaiTuiApp(App[None]):
             body.update(format_tool_payload(name, active["arguments"], denied=True))
         self._scroll_if_near_bottom()
 
-    def append_panel_card(
+    def show_transient_drawer(
         self, title: str, body: str, markdown: bool = False, markup: bool = False
     ) -> None:
+        drawer = self.query_one("#transient-drawer", Vertical)
+        self.query_one("#drawer-title", Static).update(title)
+        self.query_one("#drawer-close-hint", Static).update(t("tui.drawer.close_hint"))
+        dscroll = self.query_one("#drawer-scroll", VerticalScroll)
+        dscroll.remove_children()
+        if markdown:
+            body_widget: Markdown | Static = Markdown(body)
+        elif markup:
+            body_widget = Static(body, markup=True)
+        else:
+            body_widget = Static(render_panel_body(body))
+        dscroll.mount(body_widget)
+        dscroll.scroll_home(animate=False)
+        drawer.styles.display = "block"
+
+    def dismiss_transient_drawer(self) -> bool:
+        drawer = self.query_one("#transient-drawer", Vertical)
+        if drawer.styles.display != "none":
+            drawer.styles.display = "none"
+            self._focus_input()
+            return True
+        return False
+
+    def append_panel_card(
+        self,
+        title: str,
+        body: str,
+        markdown: bool = False,
+        markup: bool = False,
+        transient: bool = False,
+    ) -> None:
+        if transient:
+            self.show_transient_drawer(title, body, markdown=markdown, markup=markup)
+            return
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         if markdown:
             body_widget: Markdown | Static = Markdown(body)
@@ -688,15 +748,21 @@ class LaiTuiApp(App[None]):
             self.append_status_line(t("app.no_thinking"), "event-info")
 
     def action_dismiss_suggest(self) -> None:
+        if len(self.screen_stack) > 1:
+            return
         suggest = self.query_one("#cmd-suggest", OptionList)
         if suggest.styles.display != "none":
             suggest.styles.display = "none"
             self.query_one("#chat-input", ChatComposer).focus()
+            return
+        if self.dismiss_transient_drawer():
+            return
+        if self._busy:
+            self.engine.cancel()
 
     def action_handle_ctrl_c(self) -> None:
         if self._busy:
-            self.session.abort_active_stream()
-            self.append_status_line(f"⚠ {t('engine.interrupted')}", "event-warn")
+            self.engine.cancel()
             return
         inp = self.query_one("#chat-input", ChatComposer)
         if inp.text:
@@ -847,14 +913,34 @@ class LaiTuiApp(App[None]):
 
     def _submit_text(self, text: str) -> None:
         if self._busy:
+            if text and commands.can_run_while_busy(text, self.session.registry):
+                self._handle_readonly_command(text)
+                return
             self.notify(t("tui.busy_notice"), severity="warning")
             return
+        if text and not text.startswith("/"):
+            self.dismiss_transient_drawer()
         self._busy = True
         if text:
             self._history.append(text)
             self._hist_idx = None
             append_input_history(self._hist_path, text)
         self._handle_submission(text)
+
+    @work(thread=True, exclusive=False)
+    def _handle_readonly_command(self, raw_cmd: str) -> None:
+        try:
+            commands.dispatch(self.session, self.ui_adapter, raw_cmd)
+        except Exception as exc:
+            err_detail = f"{exc.__class__.__name__}: {exc}"
+            try:
+                self.call_from_thread(
+                    self.append_status_line,
+                    f"✖ {t('app.unexpected_error', err=err_detail)}",
+                    "event-err",
+                )
+            except Exception:
+                pass
 
     @work(thread=True, exclusive=True)
     def _handle_submission(self, user_input: str) -> None:

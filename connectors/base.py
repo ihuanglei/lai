@@ -319,6 +319,16 @@ class ChannelBridge:
 
         # Respect explicit per-chat `/model` overrides; otherwise follow the global active default
         target = sess.model_profile or get_active_model_name()
+        if not target:
+            if sess.remote_pipe is not None:
+                try:
+                    sess.remote_pipe.close()
+                except Exception:
+                    pass
+                sess.remote_pipe = None
+            self._session_models.pop(chat_id, None)
+            return
+
         prev_target = self._session_models.get(chat_id)
         if prev_target == target and sess.remote_pipe is not None:
             return

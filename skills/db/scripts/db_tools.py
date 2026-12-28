@@ -11,7 +11,7 @@ import sqlite3
 import urllib.parse
 from typing import Any
 
-from skills.credentials.scripts.cred_store import get_secret_url, list_db_aliases
+from core.secrets import get_secret_url, list_db_aliases
 
 ALLOWED_PREFIXES = ("SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "PRAGMA")
 FORBIDDEN_WORDS_RE = re.compile(

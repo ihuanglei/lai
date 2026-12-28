@@ -52,6 +52,7 @@ class PanelEvent:
     body: str
     markdown: bool = False
     markup: bool = False
+    transient: bool = False
 
 
 @dataclass(frozen=True)

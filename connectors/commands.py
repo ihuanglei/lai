@@ -28,7 +28,19 @@ def _complete_connect(tokens: list[str], prefix: str) -> list[tuple[str, str]]:
     return []
 
 
-@commands.register("/connect", "cmd.desc.connect", completer=_complete_connect)
+def _connect_allow_while_busy(arg: str) -> bool:
+    tokens = arg.strip().lower().split()
+    if not tokens or tokens[0] == "status":
+        return True
+    return len(tokens) >= 2 and tokens[1] in ("status", "logs")
+
+
+@commands.register(
+    "/connect",
+    "cmd.desc.connect",
+    completer=_complete_connect,
+    allow_while_busy=_connect_allow_while_busy,
+)
 def cmd_connect(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     tokens = arg.strip().split()
     all_specs = conn_mgr.list_connectors()
@@ -51,7 +63,7 @@ def cmd_connect(session: ChatSession, ui: UIAdapter, arg: str) -> None:
             lines.append(f"• {spec.title} (`{spec.name}`) — {run_label} · {cred_label}")
         lines.append("")
         lines.append(t("cmd.connect.usage", platforms=avail))
-        ui.on_event(PanelEvent(title=t("cmd.connect.panel_title"), body="\n".join(lines)))
+        ui.on_event(PanelEvent(title=t("cmd.connect.panel_title"), body="\n".join(lines), transient=True))
         return
 
     platform = tokens[0].lower()
@@ -105,6 +117,7 @@ def cmd_connect(session: ChatSession, ui: UIAdapter, arg: str) -> None:
                 title=t("cmd.connect.logs_title", title=spec.title),
                 body=body,
                 markdown=False,
+                transient=True,
             )
         )
         return

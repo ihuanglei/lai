@@ -15,11 +15,18 @@ from typing import Any
 
 from core.events import InfoEvent, PanelEvent, WarningEvent
 from core.i18n import t
-from core.secrets import SECRETS_FILE as CORE_SECRETS_FILE, get_secrets_path, read_secrets, update_secrets
+from core.secrets import (
+    SECRETS_FILE as CORE_SECRETS_FILE,
+    get_secret_url as _core_get_secret_url,
+    get_secrets_path,
+    is_user_credential as _is_user_credential,
+    list_db_aliases as _core_list_db_aliases,
+    read_secrets,
+    update_secrets,
+)
 from core.skills import get_active_ui
 
 SECRETS_FILE = CORE_SECRETS_FILE
-_NON_CRED_KEYS = frozenset({"models"})
 
 
 def _mask_secret_value(raw: str) -> str:
@@ -33,15 +40,6 @@ def _secrets_path() -> Path:
     if SECRETS_FILE != CORE_SECRETS_FILE:
         return SECRETS_FILE
     return get_secrets_path()
-
-
-def _is_user_credential(alias: str, item: Any) -> bool:
-    if alias in _NON_CRED_KEYS or not isinstance(item, dict):
-        return False
-    ctype = str(item.get("type", "")).strip().lower()
-    if ctype.startswith("connector:"):
-        return False
-    return bool(item.get("url") or ctype)
 
 
 def _load_raw() -> dict[str, Any]:
@@ -110,20 +108,11 @@ def delete_secret(alias: str) -> bool:
 
 
 def get_secret_url(alias: str) -> str | None:
-    item = _load_raw().get(alias.strip())
-    if not isinstance(item, dict):
-        return None
-    return str(item.get("url", "")).strip() or None
+    return _core_get_secret_url(alias, path=_secrets_path())
 
 
 def list_db_aliases() -> list[str]:
-    data = _load_raw()
-    return sorted(
-        k
-        for k, v in data.items()
-        if _is_user_credential(k, v)
-        and str(v.get("type", "")).lower() in ("sqlite", "sqlite3", "mysql", "postgres", "postgresql")
-    )
+    return _core_list_db_aliases(path=_secrets_path())
 
 
 def cred_list() -> dict[str, Any]:
@@ -264,7 +253,7 @@ def cmd_cred(session: Any, ui: Any, arg: str) -> None:
             detail = item.get("target") or f"{item.get('host', '')}:{item.get('port', '')}/{item.get('database', '')}"
             note = f" — {item['note']}" if item.get("note") else ""
             lines.append(f"• {item['alias']}  [{item['type']}]  {detail}{note}")
-        ui.on_event(PanelEvent(title=t("cmd.cred.panel_title"), body="\n".join(lines)))
+        ui.on_event(PanelEvent(title=t("cmd.cred.panel_title"), body="\n".join(lines), transient=True))
         return
 
     if sub in ("del", "rm", "delete"):

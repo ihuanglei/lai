@@ -1,4 +1,4 @@
-"""Scheduled reminder & recurring task tools backed by `~/.lai/schedules.json` and `lai-daemon`."""
+"""Scheduled reminder & recurring task tools backed by `.lai/schedules.json` and `lai-daemon`."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "schedule_list",
         "label": "查看定时任务",
-        "description": "列出全局 ~/.lai/schedules.json 中所有一次性提醒和周期定时任务。",
+        "description": "列出本地工作区 .lai/schedules.json 中所有一次性提醒和周期定时任务。",
         "parameters": {
             "type": "object",
             "properties": {},

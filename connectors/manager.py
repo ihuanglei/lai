@@ -13,7 +13,7 @@ from typing import Any
 
 import config  # noqa: F401 - triggers `.env` loading
 from connectors.base import BaseConnector, ConnectorSpec
-from core.pipe_daemon import daemon_rpc
+from core.pipe_daemon import daemon_rpc, register_connector_plugin
 from core.secrets import SECRETS_FILE as CORE_SECRETS_FILE, get_secrets_path, read_secrets, update_secrets
 from core.workspace import get_workspace_dir
 
@@ -342,3 +342,34 @@ def send_file(platform: str, file_path: str | Path, target: str = "", caption: s
         "target": resolved_target,
         "filename": path.name,
     }
+
+
+class _ConnectorDaemonPlugin:
+    """Adapter exposing the connectors plugin layer to `core.pipe_daemon` without reverse imports."""
+
+    def list_platforms(self) -> list[str]:
+        return [spec.name for spec in list_connectors()]
+
+    def create(
+        self,
+        platform: str,
+        *,
+        session_name: str,
+        remote_dir: str,
+        think: bool = True,
+    ) -> BaseConnector:
+        return create_connector(
+            platform,
+            session_name=session_name,
+            remote_dir=remote_dir,
+            think=think,
+        )
+
+    def send_message(self, platform: str, text: str, target: str = "") -> dict[str, Any]:
+        return send_message(platform=platform, text=text, target=target)
+
+
+register_connector_plugin(_ConnectorDaemonPlugin())
+
+# Ensure `/connect` slash command is registered whenever the connectors layer is loaded
+import connectors.commands as _connector_commands  # noqa: E402, F401

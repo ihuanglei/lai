@@ -9,12 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from core.session import (
-    _parse_frontmatter,
     append_local_memory,
     ensure_profile_files,
     load_agents_rules,
     load_lai_profile,
     load_memory_text,
+    parse_frontmatter,
 )
 
 _FRONTMATTER_BLOCK_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
@@ -152,7 +152,7 @@ def profile_update_persona(content: str, mode: str = "append") -> dict[str, Any]
 
     lai_path, pairs, old_body = _read_lai_parts()
     # Strip accidental frontmatter if the model passed a full LAI.md document
-    in_meta, clean_text = _parse_frontmatter(text)
+    in_meta, clean_text = parse_frontmatter(text)
     if not clean_text:
         return {"error": "人设正文不能为空。"}
 

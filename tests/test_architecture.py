@@ -84,6 +84,19 @@ class ArchitectureTest(unittest.TestCase):
         self.assertEqual(used - set(en.keys()), set(), "Missing i18n keys")
         self.assertEqual(set(en.keys()) - used, set(), "Unused i18n keys")
 
+    def test_skills_have_no_cross_skill_top_level_imports(self) -> None:
+        for path in _iter_project_py_files():
+            rel = path.relative_to(PROJECT_ROOT)
+            if rel.parts[0] != "skills" or len(rel.parts) < 3:
+                continue
+            own_skill = rel.parts[1]
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("skills."):
+                    parts = node.module.split(".")
+                    if len(parts) >= 2 and parts[1] != own_skill:
+                        self.fail(f"{rel} must not top-level import sibling skill `{node.module}`")
+
     def test_core_and_ui_comments_and_docstrings_are_english(self) -> None:
         for path in _iter_project_py_files():
             rel = path.relative_to(PROJECT_ROOT)

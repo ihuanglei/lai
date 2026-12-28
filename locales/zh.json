@@ -53,6 +53,8 @@
 
   "hero.model_pending": "正在获取模型...",
   "hero.model_offline": "未加载模型",
+  "hero.no_model_label": "未选择模型",
+  "hero.no_model_hint": "/model config deepseek · /model colab",
 
   "tool.denied": "已拒绝执行该工具。",
   "tool.meta.ask_user": "向用户确认",
@@ -285,6 +287,7 @@
   "cmd.connect.failed": "启动 {title} 连接器失败:\n{err}",
 
   "model.incomplete_profile": "模型配置 `{name}` 缺少 base_url、model 或 api_key。",
+  "model.none_selected": "尚未配置模型。请输入 `/model config deepseek` 配置 API Key，或输入 `/model colab` 切换 Colab GPU。",
   "backend.status_summary": "推理后端: {title} ({profile})\n接口地址: {endpoint}\n当前模型: {model}\n上下文窗: {ctx_size:,} tokens\n健康状态: {health}",
   "cmd.model.panel_title": "[bold cyan]🤖 Model[/bold cyan]",
   "cmd.model.builtin_line": "内置（{title}）",
@@ -324,6 +327,8 @@
   "app.conn_connecting": "◌ {name} 连接中...",
   "app.conn_connected": "● {name} 已连接",
   "app.conn_offline": "○ {name} 未连接",
+  "app.no_model_short": "未配置模型",
+  "app.no_model_hint": "尚未配置模型：请输入 `/model config deepseek` 配置 API Key，或输入 `/model colab` 使用 Colab GPU。",
   "app.backend_offline_hint": "当前后端 `{name}` 未连接（{err}）。可输入 /model 切换或配置模型。",
   "app.colab_offline_hint": "Colab 未连接（{err}）。可输入 /colab start 启动 Colab，或输入 /model 切换 API 模型。",
   "app.update_available_hint": "🚀 发现新版本: v{old} → v{new}（{count} 条提交），输入 /update 更新。",
@@ -334,6 +339,7 @@
 
   "tui.missing_dep": "尚未安装 Textual，请先执行以下命令安装依赖：\n  .venv/bin/pip install textual",
   "tui.busy_notice": "正在处理上一轮请求，请稍候...",
+  "tui.drawer.close_hint": "Esc 关闭",
   "tui.btn.allow": "本次允许 (Y)",
   "tui.btn.always": "本会话全部允许 (A)",
   "tui.btn.deny": "拒绝 (N)",

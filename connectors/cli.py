@@ -67,19 +67,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.action == "stop":
-        res = stop_connector_daemon(args.platform)
+        res = stop_connector_daemon(args.platform, session_name=args.session)
         print(f"[{args.platform}] {res.get('status')}")
         return 0
 
     if args.action == "status":
-        st = get_connector_status(args.platform)
+        st = get_connector_status(args.platform, session_name=args.session)
         state = f"running (pid={st['pid']})" if st["running"] else "stopped"
         cred = "configured" if st["configured"] else "not configured"
         print(f"[{args.platform}] {state} · credentials: {cred} · log: {st['log_file']}")
         return 0
 
     if args.action == "logs":
-        text = tail_connector_logs(args.platform, lines=40)
+        text = tail_connector_logs(args.platform, lines=40, session_name=args.session)
         print(text or f"[{args.platform}] No logs yet.")
         return 0
 

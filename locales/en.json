@@ -53,6 +53,8 @@
 
   "hero.model_pending": "Detecting model...",
   "hero.model_offline": "No model loaded",
+  "hero.no_model_label": "No model selected",
+  "hero.no_model_hint": "/model config deepseek · /model colab",
 
   "tool.denied": "Tool execution denied.",
   "tool.meta.ask_user": "Ask user",
@@ -285,6 +287,7 @@
   "cmd.connect.failed": "Failed to start {title} connector:\n{err}",
 
   "model.incomplete_profile": "Model profile `{name}` is missing base_url, model, or api_key.",
+  "model.none_selected": "No model configured yet. Run `/model config deepseek` for an API key, or `/model colab` for Colab GPU.",
   "backend.status_summary": "Backend:  {title} ({profile})\nEndpoint: {endpoint}\nModel:    {model}\nContext:  {ctx_size:,} tokens\nHealth:   {health}",
   "cmd.model.panel_title": "[bold cyan]🤖 Model[/bold cyan]",
   "cmd.model.builtin_line": "Built-in ({title})",
@@ -324,6 +327,8 @@
   "app.conn_connecting": "◌ {name}...",
   "app.conn_connected": "● {name}",
   "app.conn_offline": "○ {name} offline",
+  "app.no_model_short": "No model",
+  "app.no_model_hint": "No model configured yet. Run `/model config deepseek` to add an API key, or `/model colab` to use Colab GPU.",
   "app.backend_offline_hint": "Backend `{name}` is not connected ({err}). Run /model to switch or configure a model.",
   "app.colab_offline_hint": "Colab is not connected ({err}). Run /colab start to launch Colab, or /model to switch to an API model.",
   "app.update_available_hint": "🚀 Update available: v{old} → v{new} ({count} commits). Run /update to install.",
@@ -334,6 +339,7 @@
 
   "tui.missing_dep": "Textual is not installed yet. Install it first:\n  .venv/bin/pip install textual",
   "tui.busy_notice": "Assistant is still working on the current turn. Please wait...",
+  "tui.drawer.close_hint": "Esc to close",
   "tui.btn.allow": "Allow Once (Y)",
   "tui.btn.always": "Always Allow Session (A)",
   "tui.btn.deny": "Deny (N)",

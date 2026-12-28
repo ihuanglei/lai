@@ -22,12 +22,48 @@ import threading
 import time
 from collections.abc import Generator, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from core.scheduler import SchedulerService
 from core.workspace import PROJECT_ROOT, get_workspace_dir
 
 _DEFAULT_TIMEOUT = 15.0
+
+
+class ConnectorPlugin(Protocol):
+    """Abstract plugin contract bridging optional chat connectors into `lai-daemon`."""
+
+    def list_platforms(self) -> list[str]: ...
+
+    def create(
+        self,
+        platform: str,
+        *,
+        session_name: str,
+        remote_dir: str,
+        think: bool = True,
+    ) -> Any: ...
+
+    def send_message(self, platform: str, text: str, target: str = "") -> dict[str, Any]: ...
+
+
+_CONNECTOR_PLUGIN: ConnectorPlugin | None = None
+
+
+def register_connector_plugin(plugin: ConnectorPlugin) -> None:
+    """Register the optional chat connector plugin used by `PipeDaemonServer`."""
+    global _CONNECTOR_PLUGIN
+    _CONNECTOR_PLUGIN = plugin
+
+
+def _load_optional_daemon_plugins() -> None:
+    """Load optional external daemon plugin modules (defaults to `connectors.manager`)."""
+    raw = os.getenv("LAI_DAEMON_PLUGINS", "connectors.manager").strip()
+    for mod_name in (m.strip() for m in raw.split(",") if m.strip()):
+        try:
+            importlib.import_module(mod_name)
+        except Exception:
+            pass
 
 
 @contextlib.contextmanager
@@ -361,6 +397,7 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         pipe: Any | None = None,
         start_scheduler: bool = True,
         restore_services: bool = False,
+        connector_plugin: ConnectorPlugin | None = None,
     ) -> None:
         from core.pipe import PersistentColabPipe
 
@@ -370,6 +407,7 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.pipe = pipe if pipe is not None else PersistentColabPipe(session, remote_dir, use_daemon=False)
         self.pipe_lock = threading.Lock()
         self._locked_pipe = _LockedPipeProxy(self.pipe, self.pipe_lock)
+        self._connector_plugin = connector_plugin
         self.services_lock = threading.Lock()
         self._service_logs: dict[str, collections.deque[str]] = {}
         self._connector_services: dict[str, _ManagedConnectorService] = {}
@@ -402,10 +440,15 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             except Exception:
                 pass
 
+    def _active_connector_plugin(self) -> ConnectorPlugin | None:
+        return self._connector_plugin or _CONNECTOR_PLUGIN
+
     def _send_via_connector_plugin(self, platform: str, text: str, target: str) -> dict[str, Any]:
-        """Dynamically dispatch outbound messages through the optional connectors plugin layer."""
-        mgr = importlib.import_module("connectors.manager")
-        return mgr.send_message(platform=platform, text=text, target=target)
+        """Dispatch outbound messages through the registered connector plugin."""
+        plugin = self._active_connector_plugin()
+        if plugin is None:
+            raise RuntimeError("No chat connector plugin is registered in lai-daemon.")
+        return plugin.send_message(platform=platform, text=text, target=target)
 
     def _get_or_create_connector_service(self, platform: str) -> _ManagedConnectorService:
         key = f"connector:{platform}"
@@ -416,8 +459,10 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             buf = self._service_logs.setdefault(key, collections.deque(maxlen=200))
 
             def _factory(opts: dict[str, Any]) -> Any:
-                mgr = importlib.import_module("connectors.manager")
-                conn = mgr.create_connector(
+                plugin = self._active_connector_plugin()
+                if plugin is None:
+                    raise RuntimeError("No chat connector plugin is registered in lai-daemon.")
+                conn = plugin.create(
                     platform,
                     session_name=str(opts.get("session_name") or self.session_name),
                     remote_dir=str(opts.get("remote_dir") or self.remote_dir),
@@ -447,15 +492,16 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             for key, svc in self._connector_services.items():
                 items.append(svc.status())
                 seen.add(key)
-        try:
-            mgr = importlib.import_module("connectors.manager")
-            for spec in mgr.list_connectors():
-                key = f"connector:{spec.name}"
-                if key not in seen:
-                    items.append({"name": key, "running": False, "last_error": ""})
-                    seen.add(key)
-        except Exception:
-            pass
+        plugin = self._active_connector_plugin()
+        if plugin is not None:
+            try:
+                for pname in plugin.list_platforms():
+                    key = f"connector:{pname}"
+                    if key not in seen:
+                        items.append({"name": key, "running": False, "last_error": ""})
+                        seen.add(key)
+            except Exception:
+                pass
         return items
 
     def start_service(
@@ -788,6 +834,7 @@ def stop_pipe_daemon(session: str) -> bool:
 
 
 def _serve_forever(session: str, remote_dir: str) -> int:
+    _load_optional_daemon_plugins()
     server = PipeDaemonServer(session=session, remote_dir=remote_dir, restore_services=True)
     pid = os.getpid()
     _write_daemon_info(

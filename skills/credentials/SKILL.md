@@ -6,6 +6,7 @@ entry: scripts/cred_store.py
 command: /cred
 command_desc_key: cmd.desc.cred
 command_desc: 安全管理本地凭证（/cred list | add <别名> | del <别名>）
+command_readonly: default, list, ls
 enabled: true
 confirm: false
 ---

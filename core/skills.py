@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import importlib.util
 import json
 import re
@@ -15,17 +16,16 @@ from core.workspace import PROJECT_ROOT
 
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n(.*)$", re.DOTALL)
 
-# Active UIAdapter injected by core.engine.AgentEngine for interactive skill tools
-_ACTIVE_UI: Any = None
+# Context-local active UIAdapter (thread- and task-isolated for concurrent daemon services)
+_ACTIVE_UI_VAR: contextvars.ContextVar[Any] = contextvars.ContextVar("lai_active_ui", default=None)
 
 
 def set_active_ui(ui: Any) -> None:
-    global _ACTIVE_UI
-    _ACTIVE_UI = ui
+    _ACTIVE_UI_VAR.set(ui)
 
 
 def get_active_ui() -> Any:
-    return _ACTIVE_UI
+    return _ACTIVE_UI_VAR.get()
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -95,6 +95,13 @@ class SkillCommandMeta:
     skill_name: str
     takes_arg: bool = False
     desc_key: str = ""
+    readonly_subcommands: tuple[str, ...] = ()
+
+    def allows_while_busy(self, arg: str) -> bool:
+        if not self.readonly_subcommands:
+            return False
+        first = (arg.strip().split(None, 1)[0].lower()) if arg.strip() else ""
+        return first in self.readonly_subcommands
 
     @property
     def desc(self) -> str:
@@ -154,7 +161,6 @@ class SkillRegistry:
 
     def bind_ui(self, ui: Any) -> None:
         self._ui = ui
-        set_active_ui(ui)
 
     def discover(self) -> None:
         self.skills.clear()
@@ -188,12 +194,21 @@ class SkillRegistry:
                 cmd_raw = str(meta.get("command") or "").strip()
                 cmd_meta: SkillCommandMeta | None = None
                 if cmd_raw.startswith("/"):
+                    raw_ro = str(meta.get("command_readonly") or "").strip()
+                    ro_subs: tuple[str, ...] = ()
+                    if raw_ro:
+                        ro_subs = tuple(
+                            "" if tok in ("*", "default", '""') else tok.lower()
+                            for tok in (p.strip() for p in raw_ro.split(","))
+                            if tok
+                        )
                     cmd_meta = SkillCommandMeta(
                         name=cmd_raw.lower(),
                         description=str(meta.get("command_desc") or desc),
                         skill_name=name,
                         takes_arg=bool(meta.get("command_takes_arg", False)),
                         desc_key=str(meta.get("command_desc_key") or "").strip(),
+                        readonly_subcommands=ro_subs,
                     )
 
                 item = SkillMeta(
@@ -506,6 +521,7 @@ class SkillRegistry:
         tool = self.get_tool(name)
         if tool is None:
             return json.dumps({"error": f"未知或尚未激活的工具: {name}"}, ensure_ascii=False)
+        token = _ACTIVE_UI_VAR.set(self._ui) if self._ui is not None else None
         try:
             result = tool.handler(**(arguments or {}))
             if isinstance(result, str):
@@ -513,6 +529,9 @@ class SkillRegistry:
             return json.dumps(result, ensure_ascii=False, default=str)
         except Exception as exc:
             return json.dumps({"error": f"工具执行失败: {exc}"}, ensure_ascii=False)
+        finally:
+            if token is not None:
+                _ACTIVE_UI_VAR.reset(token)
 
     def system_prompt_appendix(self) -> str:
         """Inject generic routing guidelines and auto-grouped Skill metadata (zero domain hardcoding)."""

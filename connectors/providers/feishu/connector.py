@@ -119,8 +119,8 @@ class FeishuConnector(BaseConnector):
         self.app_secret = app_secret.strip()
         if not self.app_id or not self.app_secret:
             raise ValueError(
-                "Missing FEISHU_APP_ID or FEISHU_APP_SECRET. "
-                "Please set them in `.env` or environment variables."
+                "Missing Feishu app_id or app_secret. "
+                "Run `/connect feishu config` to save them securely in `.secrets.json`."
             )
 
         self._lark = self._import_sdk()
@@ -402,8 +402,8 @@ class FeishuConnector(BaseConnector):
         self._ws_client = ws_client
         if not self.bridge.allowed_users and not self.bridge.allowed_chats:
             print(
-                "[feishu] Warning: FEISHU_ALLOWED_USERS is empty (all users who can reach the bot may chat). "
-                "Set FEISHU_ALLOWED_USERS=<your_open_id> in .env to lock down access.",
+                "[feishu] Warning: allowed_users is empty (all users who can reach the bot may chat). "
+                "Run `/connect feishu config` to restrict allowed user open_ids.",
                 flush=True,
             )
         print(

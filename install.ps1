@@ -93,10 +93,13 @@ if ($pathParts -notcontains $BinDir) {
     $pathAdded = $true
 }
 
-$version = "unknown"
-$verFile = Join-Path $InstallDir "VERSION"
-if (Test-Path $verFile) {
-    $version = (Get-Content -Raw $verFile).Trim()
+$prevPyPath = $env:PYTHONPATH
+$env:PYTHONPATH = $InstallDir
+$version = (& $venvPy -c "from core import get_version; print(get_version())" 2>$null | Out-String).Trim()
+$env:PYTHONPATH = $prevPyPath
+if (-not $version) {
+    $verFile = Join-Path $InstallDir "VERSION"
+    $version = if (Test-Path $verFile) { (Get-Content -Raw $verFile).Trim() } else { "unknown" }
 }
 
 Write-Ok "LAI v$version installed successfully!"

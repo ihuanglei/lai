@@ -229,7 +229,8 @@ def ensure_profile_files() -> tuple[Path, Path]:
     return lai_path, agents_path
 
 
-def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """Parse leading YAML frontmatter (`--- ... ---`) into `(metadata_dict, body_text)`."""
     m = _FRONTMATTER_RE.match(text.lstrip("\ufeff"))
     if not m:
         return {}, text.strip()
@@ -248,7 +249,7 @@ def load_lai_profile() -> tuple[Path, str, str]:
     """Load `.lai/LAI.md`; returns (path, assistant_name, persona_body)."""
     lai_path, _ = ensure_profile_files()
     raw = lai_path.read_text(encoding="utf-8", errors="replace").strip()
-    meta, body = _parse_frontmatter(raw)
+    meta, body = parse_frontmatter(raw)
     name = meta.get("name", "").strip() or "LAI"
     if len(body) > MAX_PROFILE_CHARS:
         body = body[:MAX_PROFILE_CHARS]
@@ -353,21 +354,31 @@ class ChatSession:
     @property
     def active_model_profile(self) -> str:
         raw = (self.model_profile or get_active_model_name() or DEFAULT_MODEL_NAME).strip().lower()
+        if not raw:
+            return ""
         resolved = resolve_model_target(raw)
-        return canonical_model_id(*resolved) if resolved is not None else DEFAULT_MODEL_NAME
+        return canonical_model_id(*resolved) if resolved is not None else ""
+
+    @property
+    def has_active_model(self) -> bool:
+        """Return True if an inference model has been selected or configured."""
+        return bool(self.active_model_profile)
 
     @property
     def active_backend_short_name(self) -> str:
         """Read-only compact label for the active backend without triggering lazy instantiation."""
         if self.remote_pipe is not None:
             return self.remote_pipe.short_name
-        resolved = resolve_model_target(self.active_model_profile)
+        active = self.active_model_profile
+        if not active:
+            return t("app.no_model_short")
+        resolved = resolve_model_target(active)
         if resolved is not None:
             spec, opt = resolved
             if opt is not None and opt.id:
                 return opt.id
             return spec.title or spec.name
-        return self.active_model_profile
+        return active
 
     def _backend_context(self) -> BackendContext:
         return BackendContext(session_name=self.session, remote_dir=self.remote_dir)
@@ -375,16 +386,19 @@ class ChatSession:
     def get_pipe(self) -> InferenceBackend:
         if self.remote_pipe is None:
             target = self.active_model_profile
-            try:
-                self.remote_pipe = create_backend(target, context=self._backend_context())
-            except ValueError:
-                self.model_profile = DEFAULT_MODEL_NAME
-                self.remote_pipe = create_backend(DEFAULT_MODEL_NAME, context=self._backend_context())
+            if not target:
+                raise RuntimeError(t("model.none_selected"))
+            self.remote_pipe = create_backend(target, context=self._backend_context())
         return self.remote_pipe
+
+    def clear_model(self) -> None:
+        """Clear the active model selection and close any open backend connection."""
+        self.close()
+        self.model_profile = ""
 
     def switch_model(self, profile_name: str, *, persist_default: bool = True) -> InferenceBackend:
         """Hot-switch the active inference backend/model without clearing conversation messages."""
-        raw = (profile_name or DEFAULT_MODEL_NAME).strip().lower()
+        raw = (profile_name or "").strip().lower()
         resolved = resolve_model_target(raw)
         if resolved is None:
             raise ValueError(f"Unknown model `{raw}`.")

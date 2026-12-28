@@ -15,7 +15,7 @@ from core.backends.base import ModelOption, ModelSpec
 from core.secrets import read_secrets, update_secrets
 from core.workspace import get_workspace_dir
 
-DEFAULT_MODEL_NAME = "colab"
+DEFAULT_MODEL_NAME = ""
 
 # Single source of truth for supported providers and their fallback models.
 # Live model lists (including versioned IDs) are fetched dynamically via provider adapters.
@@ -211,7 +211,8 @@ def get_active_model_name() -> str:
 
 def set_active_model_name(target: str) -> str:
     """Persist the default active model target in `.secrets.json`."""
-    resolved = resolve_model_target(target or DEFAULT_MODEL_NAME)
+    clean_target = (target or "").strip()
+    resolved = resolve_model_target(clean_target)
     if resolved is None:
         raise ValueError(f"Unknown model `{target}`.")
     spec, opt = resolved
@@ -280,7 +281,7 @@ def remove_api_key(provider_name: str) -> bool:
         active = str(models_sec.get("active") or "").strip().lower()
         resolved = resolve_model_target(active)
         if resolved is not None and resolved[0].name == clean:
-            models_sec["active"] = DEFAULT_MODEL_NAME
+            models_sec.pop("active", None)
         return True
 
     removed, _ = update_secrets(_mutate)

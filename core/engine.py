@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 import re
+import threading
 import traceback
 from typing import Any
 
@@ -51,19 +52,38 @@ class AgentEngine:
         self.ui = ui
         self.hooks: list[LoopHook] = list(hooks) if hooks is not None else default_hooks()
         self.max_parallel_tools = max(1, int(max_parallel_tools))
+        self._cancel_lock = threading.Lock()
+        self._active_cancel: threading.Event | None = None
         # Bind the active UI adapter so interactive tools work with any frontend
         self.session.registry.bind_ui(ui)
+
+    def cancel(self) -> bool:
+        """Cooperatively cancel the active turn and abort any in-flight backend stream."""
+        with self._cancel_lock:
+            ev = self._active_cancel
+        if ev is None:
+            return False
+        already = ev.is_set()
+        ev.set()
+        self.session.abort_active_stream()
+        return not already
 
     def _call_remote_once(
         self,
         tools: list[dict[str, Any]] | None,
         *,
         think_override: bool | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool, str]:
         """Execute a single remote LLM stream call.
 
         Returns `(reply, thought, calls, ok, err_msg, interrupted, tb_text)`.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            msg = t("engine.interrupted")
+            self.ui.on_event(WarningEvent(msg))
+            return "", "", [], False, msg, True, ""
+
         pipe = self.session.get_pipe()
         payload: dict[str, Any] = {
             "cmd": "chat",
@@ -77,11 +97,17 @@ class AgentEngine:
 
         try:
             pipe.connect(progress_runner=self.ui.run_with_progress)
+            if cancel_event is not None and cancel_event.is_set():
+                msg = t("engine.interrupted")
+                self.ui.on_event(WarningEvent(msg))
+                return "", "", [], False, msg, True, ""
             events = pipe.stream_chat(payload, progress_runner=self.ui.run_with_progress)
             stream_errors: list[str] = []
 
             def _observe_stream():
                 for ev in events:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
                     if ev.get("type") == "error":
                         msg = str(ev.get("message") or "").strip()
                         if msg:
@@ -94,6 +120,10 @@ class AgentEngine:
                 raw_mode=self.session.raw_mode,
                 assistant_name=self.session.assistant_name,
             )
+            if cancel_event is not None and cancel_event.is_set():
+                msg = t("engine.interrupted")
+                self.ui.on_event(WarningEvent(msg))
+                return reply, thought, [], False, msg, True, ""
             err_detail = "" if ok else (stream_errors[-1] if stream_errors else t("stream.remote_error"))
             return reply, thought, calls, ok, err_detail, False, ""
         except KeyboardInterrupt:
@@ -102,6 +132,10 @@ class AgentEngine:
             self.ui.on_event(WarningEvent(msg))
             return "", "", [], False, msg, True, ""
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                msg = t("engine.interrupted")
+                self.ui.on_event(WarningEvent(msg))
+                return "", "", [], False, msg, True, ""
             err_msg = str(exc) or exc.__class__.__name__
             return "", "", [], False, err_msg, False, traceback.format_exc()
 
@@ -117,10 +151,12 @@ class AgentEngine:
             reply, thought, calls, ok, err_msg, interrupted, tb_text = self._call_remote_once(
                 tools,
                 think_override=think_override,
+                cancel_event=ctx.cancel_event,
             )
             if ok:
                 return reply, thought, calls, True, ""
             if interrupted:
+                ctx.aborted = True
                 return "", "", [], False, err_msg
 
             recovered = False
@@ -190,28 +226,35 @@ class AgentEngine:
     def run_turn(self, user_input: str) -> str:
         """Run a full user turn across one or more model + tool execution steps."""
         ctx = self._prepare_user_turn(user_input)
-        for hook in self.hooks:
-            hook.on_turn_start(ctx)
+        with self._cancel_lock:
+            self._active_cancel = ctx.cancel_event
+        try:
+            for hook in self.hooks:
+                hook.on_turn_start(ctx)
 
-        while not ctx.aborted and not ctx.need_wrapup_summary:
-            if not self._run_step(ctx):
-                break
+            while not ctx.aborted and not ctx.need_wrapup_summary and not ctx.cancel_event.is_set():
+                if not self._run_step(ctx):
+                    break
 
-        if ctx.turn_ok and ctx.need_wrapup_summary and not ctx.final_answer:
-            self._run_wrapup_summary(ctx)
+            if ctx.turn_ok and ctx.need_wrapup_summary and not ctx.final_answer and not ctx.cancel_event.is_set():
+                self._run_wrapup_summary(ctx)
 
-        if not ctx.turn_ok:
-            # First step failed before producing any state: roll back user turn and restore attachments
-            if ctx.user_msg is not None and self.session.messages and self.session.messages[-1] is ctx.user_msg:
-                self.session.messages.pop()
-            if ctx.attachments:
-                self.session.pending_attachments[:0] = ctx.attachments
-                self.ui.on_event(AttachmentsChangedEvent(count=len(self.session.pending_attachments)))
+            if not ctx.turn_ok:
+                # First step failed before producing any state: roll back user turn and restore attachments
+                if ctx.user_msg is not None and self.session.messages and self.session.messages[-1] is ctx.user_msg:
+                    self.session.messages.pop()
+                if ctx.attachments:
+                    self.session.pending_attachments[:0] = ctx.attachments
+                    self.ui.on_event(AttachmentsChangedEvent(count=len(self.session.pending_attachments)))
 
-        for hook in self.hooks:
-            hook.on_turn_end(ctx)
+            for hook in self.hooks:
+                hook.on_turn_end(ctx)
 
-        return ctx.final_answer
+            return ctx.final_answer
+        finally:
+            with self._cancel_lock:
+                if self._active_cancel is ctx.cancel_event:
+                    self._active_cancel = None
 
     def _run_step(self, ctx: TurnContext) -> bool:
         """Execute a single Step (pre-step hooks -> model call -> tool batch -> post-step hooks).
@@ -339,6 +382,8 @@ class AgentEngine:
 
         # Phase 1: Announce tool starts and run pre-execute hooks (e.g. confirmation prompts) sequentially
         for call_ctx in parsed_calls:
+            if ctx.cancel_event.is_set():
+                return True
             self.ui.on_event(
                 ToolStartEvent(
                     name=call_ctx.name,
@@ -394,6 +439,8 @@ class AgentEngine:
                 raw_outputs[idx] = out
         else:
             for idx in non_interactive_indices:
+                if ctx.cancel_event.is_set():
+                    return True
                 c = parsed_calls[idx]
                 raw_outputs[idx] = self.ui.run_with_progress(
                     t("engine.running_tool", name=c.label),

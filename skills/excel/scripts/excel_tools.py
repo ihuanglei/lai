@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 from core.workspace import get_workspace_dir
-from skills.db.scripts.db_tools import connect_db, get_db_url, validate_readonly_sql
 
 
 def _get_exports_dir() -> tuple[Path, Path]:
@@ -194,6 +193,13 @@ def excel_export_sql(
     max_rows: int = 10000,
 ) -> dict[str, Any]:
     """Run a read-only SQL query locally and export directly to `.lai/exports/` (rows never leave localhost)."""
+    try:
+        from skills.db.scripts.db_tools import connect_db, get_db_url, validate_readonly_sql
+    except ImportError as exc:
+        raise RuntimeError(
+            "SQL 导出依赖 `skills/db` 技能，当前未安装该技能；可改用 `excel_export_rows` 直接导出数据行。"
+        ) from exc
+
     safe_sql = validate_readonly_sql(sql)
     safe_limit = max(1, min(int(max_rows or 10000), 50000))
 

@@ -11,11 +11,50 @@ import os
 from pathlib import Path
 from typing import Any
 
+from core.workspace import get_workspace_dir
+
 DEFAULT_LANG = "zh"
 SUPPORTED_LANGS = ("en", "zh")
 LOCALES_DIR = Path(__file__).resolve().parents[1] / "locales"
 
 _CATALOGS: dict[str, dict[str, str]] = {}
+
+
+def _settings_path() -> Path:
+    return get_workspace_dir() / "settings.json"
+
+
+def _load_saved_lang() -> str:
+    path = _settings_path()
+    if not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return str(data.get("lang") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _save_lang(lang: str) -> None:
+    try:
+        path = _settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                pass
+        data["lang"] = lang
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
 
 
 def normalize_lang(raw: str | None) -> str:
@@ -30,7 +69,7 @@ def normalize_lang(raw: str | None) -> str:
     return DEFAULT_LANG
 
 
-_CURRENT_LANG: str = normalize_lang(os.getenv("LAI_LANG"))
+_CURRENT_LANG: str = normalize_lang(os.getenv("LAI_LANG") or _load_saved_lang())
 
 
 def _load_catalog(lang: str) -> dict[str, str]:
@@ -50,8 +89,8 @@ def get_lang() -> str:
     return _CURRENT_LANG
 
 
-def set_lang(lang: str) -> str:
-    """Switch the active UI locale at runtime. Raises ValueError if unsupported."""
+def set_lang(lang: str, *, persist: bool = False) -> str:
+    """Switch the active UI locale at runtime (optionally persisting to `.lai/settings.json`)."""
     global _CURRENT_LANG
     cleaned = lang.strip().lower().split(".")[0].replace("_", "-")
     if cleaned.startswith("zh"):
@@ -61,6 +100,8 @@ def set_lang(lang: str) -> str:
     else:
         raise ValueError(f"Unsupported language: {lang!r}. Supported: {', '.join(SUPPORTED_LANGS)}")
     _CURRENT_LANG = resolved
+    if persist:
+        _save_lang(resolved)
     return _CURRENT_LANG
 
 

@@ -104,3 +104,36 @@ def update_secrets(
         result = mutator(data)
         _write_unlocked(target, data)
     return result, target
+
+
+_RESERVED_SECRET_KEYS = frozenset({"models"})
+_DB_SECRET_TYPES = frozenset({"sqlite", "sqlite3", "mysql", "postgres", "postgresql"})
+
+
+def is_user_credential(alias: str, item: Any) -> bool:
+    """Return True if `(alias, item)` represents a user-managed connection credential (not models/connectors)."""
+    if alias in _RESERVED_SECRET_KEYS or not isinstance(item, dict):
+        return False
+    ctype = str(item.get("type", "")).strip().lower()
+    if ctype.startswith("connector:"):
+        return False
+    return bool(item.get("url") or ctype)
+
+
+def get_secret_url(alias: str, *, path: Path | None = None) -> str | None:
+    """Return the raw connection URL stored under `alias`, or None if absent."""
+    item = read_secrets(path=path).get(alias.strip())
+    if not isinstance(item, dict):
+        return None
+    return str(item.get("url", "")).strip() or None
+
+
+def list_db_aliases(*, path: Path | None = None) -> list[str]:
+    """Return sorted database credential aliases stored in `.secrets.json`."""
+    data = read_secrets(path=path)
+    return sorted(
+        k
+        for k, v in data.items()
+        if is_user_credential(k, v)
+        and str(v.get("type", "")).strip().lower() in _DB_SECRET_TYPES
+    )

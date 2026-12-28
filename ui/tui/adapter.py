@@ -84,7 +84,14 @@ class TextualUIAdapter(UIAdapter):
                 event.tool_name,
             )
         elif isinstance(event, PanelEvent):
-            self._call_ui(self._app.append_panel_card, event.title, event.body, event.markdown, event.markup)
+            self._call_ui(
+                self._app.append_panel_card,
+                event.title,
+                event.body,
+                event.markdown,
+                event.markup,
+                event.transient,
+            )
         elif isinstance(event, DividerEvent):
             self._call_ui(self._app.append_divider_banner, event.title, event.subtitle)
         elif isinstance(event, ThinkingEvent):

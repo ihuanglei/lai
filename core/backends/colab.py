@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+import collections
+import os
+import re
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import config
@@ -16,6 +20,181 @@ from core.backends.base import (
 )
 from core.i18n import t
 from core.pipe import PersistentColabPipe
+from core.workspace import PROJECT_ROOT
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
+_OLLAMA_PROGRESS_RE = re.compile(r"^pulling\s+(?:manifest|[0-9a-f]+:\s*\d+%)\b", re.IGNORECASE)
+
+
+def _clean_script_line(raw: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", raw).strip()
+
+
+def _colab_session_listed(session_name: str) -> bool | None:
+    """Query `colab sessions` to check if `session_name` exists without SSH handshake."""
+    try:
+        res = subprocess.run(
+            ["colab", "sessions"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    out = res.stdout or ""
+    pattern = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(session_name)}(?![A-Za-z0-9_-])")
+    return bool(pattern.search(out))
+
+
+def probe_colab_session(session_name: str, remote_dir: str = "/content/lai") -> str:
+    """Probe Colab runtime status: 'ready' | 'exists_unready' | 'timeout' | 'absent'."""
+    listed = _colab_session_listed(session_name)
+    if listed is False:
+        return "absent"
+    probe_pipe = PersistentColabPipe(session_name, remote_dir)
+    try:
+        probe_pipe.connect(timeout=12.0)
+        return "ready"
+    except Exception:
+        pass
+    finally:
+        probe_pipe.close()
+    if listed is True:
+        return "exists_unready"
+    try:
+        res = subprocess.run(
+            ["colab", "ssh", "-s", session_name, "--", "true"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
+        return "exists_unready" if res.returncode == 0 else "absent"
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except Exception:
+        return "absent"
+
+
+def run_colab_launcher(
+    session_name: str,
+    remote_dir: str,
+    action: str,
+    gpu_arg: str = "",
+    *,
+    on_info: Callable[[str], None] | None = None,
+    progress_runner: Callable[[str, Callable[[], Any]], Any] = passthrough_progress,
+) -> tuple[bool, str, str]:
+    """Run `lai.sh`/`lai.ps1 colab <start|sync>` and stream step progress.
+
+    Returns `(ok, gpu_label, error_message)`.
+    """
+    raw_gpu = gpu_arg.strip().upper()
+    if action == "sync" and not raw_gpu:
+        gpu = ""
+        gpu_label = "auto"
+    else:
+        gpu = raw_gpu or "L4"
+        gpu_label = gpu
+    if gpu and not re.fullmatch(r"[A-Z0-9_-]{1,16}", gpu):
+        return False, gpu_label, t("cmd.start.invalid_gpu", gpu=gpu_arg.strip())
+
+    if os.name == "nt":
+        launcher = PROJECT_ROOT / "lai.ps1"
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher), "colab", action]
+    else:
+        launcher = PROJECT_ROOT / "lai.sh"
+        cmd = ["bash", str(launcher), "colab", action]
+    if gpu:
+        cmd.append(gpu)
+
+    if not launcher.is_file():
+        return False, gpu_label, t("cmd.start.missing_script", path=str(launcher))
+
+    tail: collections.deque[str] = collections.deque(maxlen=25)
+    last_progress = ""
+    emit = on_info or (lambda _msg: None)
+
+    def _run_script() -> int:
+        nonlocal last_progress
+        env = dict(os.environ)
+        env["LAI_SESSION"] = session_name
+        env["LAI_SKIP_PIPE_DAEMON"] = "1"
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = _clean_script_line(raw_line)
+            if not line:
+                continue
+            if _OLLAMA_PROGRESS_RE.match(line):
+                last_progress = line
+                continue
+            tail.append(line)
+            if line.startswith("[lai] 1/4"):
+                emit(t("cmd.start.step1", session=session_name, gpu=gpu))
+            elif line.startswith("[lai] 2/4"):
+                emit(t("cmd.start.step2", remote_dir=remote_dir))
+            elif line.startswith("[lai] 3/4"):
+                emit(t("cmd.start.step3"))
+            elif line.startswith("[lai] 4/4"):
+                emit(t("cmd.start.step4"))
+            elif line.startswith("[lai] ") or line.startswith("[init_model] "):
+                emit(line)
+        return proc.wait()
+
+    is_sync = action == "sync"
+    running_msg = t("cmd.sync.running", gpu=gpu_label) if is_sync else t("cmd.start.running", gpu=gpu_label)
+
+    try:
+        rc = progress_runner(running_msg, _run_script)
+    except Exception as exc:
+        err_text = t("cmd.sync.failed", err=str(exc)) if is_sync else t("cmd.start.failed", err=str(exc))
+        return False, gpu_label, err_text
+
+    if rc != 0:
+        err_lines = list(tail)
+        if last_progress:
+            err_lines.append(last_progress)
+        err_msg = "\n".join(err_lines) or f"exit code {rc}"
+        err_text = t("cmd.sync.failed", err=err_msg) if is_sync else t("cmd.start.failed", err=err_msg)
+        return False, gpu_label, err_text
+
+    return True, gpu_label, ""
+
+
+def stop_colab_session(
+    session_name: str,
+    *,
+    progress_runner: Callable[[str, Callable[[], Any]], Any] = passthrough_progress,
+) -> tuple[bool, str]:
+    """Release the remote Colab runtime via `colab stop`."""
+    def _run_stop() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["colab", "stop", "-s", session_name],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    try:
+        res = progress_runner(t("cmd.stop.running", session=session_name), _run_stop)
+    except Exception as exc:
+        return False, t("cmd.stop.failed", err=str(exc))
+
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+        return False, t("cmd.stop.failed", err=err)
+    return True, ""
 
 
 def _format_ollama_model_name(raw_model: str) -> str:

@@ -9,6 +9,7 @@ composable, independently testable hooks.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,6 +74,7 @@ class TurnContext:
     last_error: str = ""
     tool_events: list[str] = field(default_factory=list)
     thoughts: list[str] = field(default_factory=list)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass

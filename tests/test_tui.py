@@ -183,8 +183,18 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("simulated UI crash", get_daily_log_file().read_text(encoding="utf-8"))
 
     async def test_startup_probe_connected_and_offline(self) -> None:
+        # 0) Unconfigured fresh start: does NOT implicitly probe Colab or show errors
+        app_new = self._make_zero_skill_app(auto_connect=True)
+        async with app_new.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.1)
+            self.assertEqual(app_new._conn_state, "unconfigured")
+            self.assertEqual(len(app_new.query(".event-err")), 0)
+            self.assertEqual(len(app_new.query(".event-warn")), 0)
+            self.assertGreaterEqual(len(app_new.query(".event-info")), 1)
+
         # 1) Connected case
         app_ok = self._make_zero_skill_app(auto_connect=True)
+        app_ok.session.model_profile = "colab"
         pipe_ok = app_ok.session.get_pipe()
         pipe_ok.connect = lambda *a, **kw: None  # type: ignore[method-assign]
         pipe_ok.is_alive = lambda: True  # type: ignore[method-assign]
@@ -196,6 +206,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
 
         # 2) Offline case
         app_fail = self._make_zero_skill_app(auto_connect=True)
+        app_fail.session.model_profile = "colab"
         pipe_fail = app_fail.session.get_pipe()
 
         def fail_connect(*a, **kw) -> None:
@@ -206,6 +217,73 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause(0.15)
             self.assertEqual(app_fail._conn_state, "offline")
             self.assertTrue(any("session not found" in str(w.render()) for w in app_fail.query(".event-warn")))
+
+    async def test_transient_drawer_readonly_while_busy_and_engine_cancel(self) -> None:
+        import threading
+
+        app = self._make_zero_skill_app()
+        started = threading.Event()
+        released = threading.Event()
+
+        from core.backends.base import InferenceBackend
+
+        class SlowStreamPipe(InferenceBackend):
+            def __init__(self) -> None:
+                self.profile_name = "test"
+                self.remote_model = "slow-model"
+                self._closed_intentionally = False
+
+            def connect(self, *a, **kw) -> None:
+                pass
+
+            def is_alive(self) -> bool:
+                return not self._closed_intentionally
+
+            def request_status(self, *a, **kw) -> str:
+                return "ok"
+
+            def close(self) -> None:
+                self._closed_intentionally = True
+                released.set()
+
+            def stream_chat(self, payload, progress_runner=None):
+                started.set()
+                yield {"type": "content", "text": "part1 "}
+                released.wait(timeout=3.0)
+                if not self._closed_intentionally:
+                    yield {"type": "content", "text": "part2"}
+                    yield {"type": "done"}
+
+        app.session.model_profile = "colab"
+        app.session.remote_pipe = SlowStreamPipe()  # type: ignore[assignment]
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.05)
+            # Start a slow turn
+            app._submit_text("long running question")
+            await pilot.pause(0.1)
+            self.assertTrue(started.is_set())
+            self.assertTrue(app._busy)
+
+            # While busy, read-only `/help` runs and renders in bottom transient drawer (not chat-scroll)
+            app._submit_text("/help")
+            await pilot.pause(0.15)
+            drawer = app.query_one("#transient-drawer")
+            self.assertEqual(drawer.styles.display, "block")
+            self.assertEqual(len(app.query("#chat-scroll .panel-card")), 0)
+
+            # First Esc closes the transient drawer without cancelling inference
+            await pilot.press("escape")
+            await pilot.pause(0.05)
+            self.assertEqual(drawer.styles.display, "none")
+            self.assertTrue(app._busy)
+
+            # Second Esc cancels the active inference cleanly without emitting ErrorEvent
+            await pilot.press("escape")
+            await pilot.pause(0.25)
+            self.assertFalse(app._busy)
+            self.assertEqual(len(app.query(".event-err")), 0)
+            self.assertGreaterEqual(len(app.query(".event-warn")), 1)
 
 
 if __name__ == "__main__":

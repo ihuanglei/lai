@@ -1,18 +1,14 @@
-# Drive Colab GPU + Ollama inference locally via google-colab-cli (Windows PowerShell)
+﻿# LAI (Local AI) — Local-first terminal AI assistant (Windows PowerShell)
 #
 # Usage:
-#   lai [-c] [doc.md ...]      Launch full-screen Textual TUI (default; -c continues last chat)
-#   lai start [L4|T4]          Start Colab runtime (default L4), install Ollama, pull model
-#   lai sync [L4|T4]           Reuse existing session: upload scripts & run init_model.py
-#   lai chat|tui [-c] [...]    Explicit alias for launching Textual TUI
-#   lai connect feishu [...]   Connect LAI to Feishu via WebSocket
-#   lai status                 Check remote GPU VRAM and Ollama status
-#   lai usage                  Check Colab compute unit balance and burn rate
-#   lai logs                   Tail remote Ollama server logs
-#   lai stop                   Release Colab runtime (stops compute unit billing)
-#   lai version                Show current LAI version
-#   lai update [--check]       Check or update LAI from Git remote
-#   lai help                   Show this help message
+#   lai [-c] [file ...]                          Launch full-screen Textual TUI (default; -c continues last chat)
+#   lai chat|tui [-c] [file ...]                 Explicit alias for launching Textual TUI
+#   lai colab <start|sync|stop|status|usage|logs> [args...]
+#                                                Manage Google Colab GPU runtime (optional backend)
+#   lai connect <platform> [start|stop|...]      Manage chat connectors (e.g. Feishu)
+#   lai update [--check]                         Check or update LAI from Git remote
+#   lai version                                  Show current LAI version
+#   lai help                                     Show this help message
 
 param(
     [Parameter(Position = 0)]
@@ -74,80 +70,110 @@ function Run-RemoteInit($Preset) {
 }
 
 function Show-Usage {
-    Write-Host "Usage: lai <start|sync|chat|tui|status|usage|logs|stop|version|update> [args...]"
-    exit 1
+    Write-Host "LAI (Local AI) — Local-first terminal AI assistant"
+    Write-Host ""
+    Write-Host "Usage:"
+    Write-Host "  lai [-c] [file ...]                          Launch full-screen Textual TUI (default)"
+    Write-Host "  lai chat|tui [-c] [file ...]                 Explicit alias for launching Textual TUI"
+    Write-Host "  lai colab <start|sync|stop|status|usage|logs> [args...]"
+    Write-Host "                                               Manage Google Colab GPU runtime"
+    Write-Host "  lai connect <platform> [start|stop|...]      Manage chat connectors (e.g. Feishu)"
+    Write-Host "  lai update [--check]                         Check or update LAI from Git remote"
+    Write-Host "  lai version                                  Show current LAI version"
+    Write-Host "  lai help                                     Show this help message"
+    exit 0
 }
 
-if (-not $Subcommand) { Show-Usage }
+function Invoke-Colab([string[]]$ColabArgs) {
+    $action = if ($ColabArgs.Count -gt 0) { $ColabArgs[0].ToLower() } else { "" }
+    $more = if ($ColabArgs.Count -gt 1) { $ColabArgs[1..($ColabArgs.Count - 1)] } else { @() }
+
+    if (-not $action -or $action -in @("help", "-h", "--help")) {
+        Write-Host "Usage: lai colab <start [L4|T4] | sync [L4|T4] | stop | status | usage | logs>"
+        exit 0
+    }
+
+    Require-Colab
+    switch ($action) {
+        "start" {
+            $gpu = if ($more.Count -gt 0) { $more[0] } else { "L4" }
+            $preset = Resolve-Preset $gpu
+
+            Write-Host "[lai] 1/4 Creating Colab session: session=$Session, gpu=$($preset.Gpu)"
+            & colab new -s $Session --gpu $preset.Gpu
+
+            Write-Host "[lai] 2/4 Uploading scripts to $RemoteDir"
+            Upload-Scripts
+
+            Write-Host "[lai] 3/4 Checking GPU"
+            & colab ssh -s $Session -- "nvidia-smi --query-gpu=name,memory.total --format=csv"
+
+            Write-Host "[lai] 4/4 Initializing Ollama and loading model (model=$($preset.Model), ctx=$($preset.Ctx))"
+            Run-RemoteInit $preset
+
+            if ($env:LAI_SKIP_PIPE_DAEMON -ne "1") {
+                & $pyBin -m core.pipe_daemon start -s $Session --remote-dir $RemoteDir
+            }
+
+            Write-Host ""
+            Write-Host "[lai] Ready! Run 'lai' to start chatting, or 'lai colab stop' when finished."
+        }
+        "sync" {
+            $gpu = if ($more.Count -gt 0) { $more[0] } else { "" }
+            if (-not $gpu) {
+                $gpuRaw = (& colab ssh -s $Session -- "nvidia-smi --query-gpu=name --format=csv,noheader" 2>$null) -join " "
+                if ($gpuRaw -match "T4") { $gpu = "T4" } elseif ($gpuRaw -match "A100") { $gpu = "A100" } elseif ($gpuRaw -match "L4") { $gpu = "L4" } else { $gpu = "L4" }
+                Write-Host "[lai] Detected remote GPU: $gpu"
+            }
+            $preset = Resolve-Preset $gpu
+            Write-Host "[lai] Syncing scripts to ${Session}:${RemoteDir} (gpu=$gpu)"
+            Upload-Scripts
+            Write-Host "[lai] Initializing Ollama (model=$($preset.Model), ctx=$($preset.Ctx))"
+            Run-RemoteInit $preset
+            if ($env:LAI_SKIP_PIPE_DAEMON -ne "1") {
+                & $pyBin -m core.pipe_daemon start -s $Session --remote-dir $RemoteDir
+            }
+        }
+        "status" {
+            & colab ssh -s $Session -- "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv && echo '--- ollama ps ---' && OLLAMA_HOST=127.0.0.1:11434 ollama ps"
+        }
+        "usage" {
+            & colab usage
+        }
+        "logs" {
+            & colab ssh -s $Session -- "tail -n 60 /tmp/ollama_server.log"
+        }
+        "stop" {
+            & $pyBin -m core.pipe_daemon stop -s $Session 2>$null
+            Write-Host "[lai] Releasing Colab session: $Session"
+            & colab stop -s $Session
+            Write-Host "[lai] Released; compute unit billing stopped."
+        }
+        default {
+            Write-Error "[lai] Unknown colab subcommand: $action (available: start | sync | stop | status | usage | logs)"
+            exit 1
+        }
+    }
+}
 
 $env:PYTHONPATH = if ($env:PYTHONPATH) { "$ScriptDir;$($env:PYTHONPATH)" } else { $ScriptDir }
 $env:LAI_SESSION = $Session
 $pyBin = Get-PythonBin
 
 switch ($Subcommand.ToLower()) {
-    "start" {
-        Require-Colab
-        $gpu = if ($RestArgs.Count -gt 0) { $RestArgs[0] } else { "L4" }
-        $preset = Resolve-Preset $gpu
-
-        Write-Host "[lai] 1/4 Creating Colab session: session=$Session, gpu=$($preset.Gpu)"
-        & colab new -s $Session --gpu $preset.Gpu
-
-        Write-Host "[lai] 2/4 Uploading scripts to $RemoteDir"
-        Upload-Scripts
-
-        Write-Host "[lai] 3/4 Checking GPU"
-        & colab ssh -s $Session -- "nvidia-smi --query-gpu=name,memory.total --format=csv"
-
-        Write-Host "[lai] 4/4 Initializing Ollama and loading model (model=$($preset.Model), ctx=$($preset.Ctx))"
-        Run-RemoteInit $preset
-
-        & $pyBin -m core.pipe_daemon start -s $Session --remote-dir $RemoteDir
-
-        Write-Host ""
-        Write-Host "[lai] Ready! Run 'lai chat' to start chatting, or 'lai stop' when finished."
-    }
-    "sync" {
-        Require-Colab
-        $gpu = if ($RestArgs.Count -gt 0) { $RestArgs[0] } else { "" }
-        if (-not $gpu) {
-            $gpuRaw = (& colab ssh -s $Session -- "nvidia-smi --query-gpu=name --format=csv,noheader" 2>$null) -join " "
-            if ($gpuRaw -match "T4") { $gpu = "T4" } elseif ($gpuRaw -match "A100") { $gpu = "A100" } elseif ($gpuRaw -match "L4") { $gpu = "L4" } else { $gpu = "L4" }
-            Write-Host "[lai] Detected remote GPU: $gpu"
-        }
-        $preset = Resolve-Preset $gpu
-        Write-Host "[lai] Syncing scripts to ${Session}:${RemoteDir} (gpu=$gpu)"
-        Upload-Scripts
-        Write-Host "[lai] Initializing Ollama (model=$($preset.Model), ctx=$($preset.Ctx))"
-        Run-RemoteInit $preset
-        & $pyBin -m core.pipe_daemon start -s $Session --remote-dir $RemoteDir
+    "" {
+        & $pyBin -m ui.tui --session $Session --remote-dir $RemoteDir
     }
     { $_ -in @("chat", "tui") } {
         & $pyBin -m ui.tui --session $Session --remote-dir $RemoteDir @RestArgs
     }
+    "colab" {
+        Invoke-Colab $RestArgs
+    }
     "connect" {
         & $pyBin -m connectors.cli @RestArgs
     }
-    "status" {
-        Require-Colab
-        & colab ssh -s $Session -- "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv && echo '--- ollama ps ---' && OLLAMA_HOST=127.0.0.1:11434 ollama ps"
-    }
-    "usage" {
-        Require-Colab
-        & colab usage
-    }
-    "logs" {
-        Require-Colab
-        & colab ssh -s $Session -- "tail -n 60 /tmp/ollama_server.log"
-    }
-    "stop" {
-        Require-Colab
-        & $pyBin -m core.pipe_daemon stop -s $Session 2>$null
-        Write-Host "[lai] Releasing Colab session: $Session"
-        & colab stop -s $Session
-        Write-Host "[lai] Released; compute unit billing stopped."
-    }
-    "version" {
+    { $_ -in @("version", "-v", "--version") } {
         & $pyBin -m core.updater --version
     }
     "update" {
@@ -155,9 +181,6 @@ switch ($Subcommand.ToLower()) {
     }
     { $_ -in @("help", "-h", "--help") } {
         Show-Usage
-    }
-    "" {
-        & $pyBin -m ui.tui --session $Session --remote-dir $RemoteDir
     }
     default {
         if ($Subcommand.StartsWith("-") -or (Test-Path $Subcommand)) {

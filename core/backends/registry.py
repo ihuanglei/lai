@@ -18,6 +18,7 @@ from core.backends.store import (
     resolve_model_target,
     write_provider_model_cache,
 )
+from core.i18n import t
 
 
 class BackendFactory(Protocol):
@@ -112,6 +113,8 @@ def create_backend(
 ) -> InferenceBackend:
     """Instantiate the requested inference backend uniformly via `MODEL_REGISTRY`."""
     raw = (model_target or get_active_model_name() or DEFAULT_MODEL_NAME).strip().lower()
+    if not raw:
+        raise ValueError(t("model.none_selected"))
     resolved = resolve_model_target(raw)
     if resolved is None:
         raise ValueError(f"Unknown model `{raw}`.")

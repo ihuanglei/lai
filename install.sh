@@ -73,10 +73,11 @@ exec "${INSTALL_DIR}/lai.sh" "\$@"
 EOF
 chmod +x "$WRAPPER"
 
-VERSION="unknown"
-if [[ -f "${INSTALL_DIR}/VERSION" ]]; then
+VERSION="$(PYTHONPATH="$INSTALL_DIR" "${INSTALL_DIR}/.venv/bin/python" -c 'from core import get_version; print(get_version())' 2>/dev/null || true)"
+if [[ -z "$VERSION" && -f "${INSTALL_DIR}/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "${INSTALL_DIR}/VERSION")"
 fi
+VERSION="${VERSION:-unknown}"
 
 ok "LAI v${VERSION} installed successfully!"
 echo ""
