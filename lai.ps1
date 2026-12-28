@@ -10,15 +10,11 @@
 #   lai version                                  Show current LAI version
 #   lai help                                     Show this help message
 
-param(
-    [Parameter(Position = 0)]
-    [string]$Subcommand = "",
-
-    [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
-    [string[]]$RestArgs = @()
-)
-
 $ErrorActionPreference = "Stop"
+
+# Parse raw `$args` directly so leading flags like `-c`, `--model`, `-V`, `-h` are never swallowed.
+$Subcommand = if ($args.Count -gt 0) { [string]$args[0] } else { "" }
+$RestArgs = if ($args.Count -gt 1) { [string[]]($args[1..($args.Count - 1)]) } else { @() }
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Session = if ($env:LAI_SESSION) { $env:LAI_SESSION } else { "lai" }
@@ -121,7 +117,10 @@ function Invoke-Colab([string[]]$ColabArgs) {
         "sync" {
             $gpu = if ($more.Count -gt 0) { $more[0] } else { "" }
             if (-not $gpu) {
+                $prevPref = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
                 $gpuRaw = (& colab ssh -s $Session -- "nvidia-smi --query-gpu=name --format=csv,noheader" 2>$null) -join " "
+                $ErrorActionPreference = $prevPref
                 if ($gpuRaw -match "T4") { $gpu = "T4" } elseif ($gpuRaw -match "A100") { $gpu = "A100" } elseif ($gpuRaw -match "L4") { $gpu = "L4" } else { $gpu = "L4" }
                 Write-Host "[lai] Detected remote GPU: $gpu"
             }
@@ -144,9 +143,13 @@ function Invoke-Colab([string[]]$ColabArgs) {
             & colab ssh -s $Session -- "tail -n 60 /tmp/ollama_server.log"
         }
         "stop" {
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             & $pyBin -m core.pipe_daemon stop -s $Session 2>$null
+            $ErrorActionPreference = $prevPref
             Write-Host "[lai] Releasing Colab session: $Session"
             & colab stop -s $Session
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Write-Host "[lai] Released; compute unit billing stopped."
         }
         default {
@@ -191,3 +194,4 @@ switch ($Subcommand.ToLower()) {
         }
     }
 }
+if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from core.backends.base import ModelOption, ModelSpec
+from core.fs import atomic_write_json, file_lock
 from core.secrets import read_secrets, update_secrets
 from core.workspace import get_workspace_dir
 
@@ -84,13 +85,11 @@ def write_provider_model_cache(provider_name: str, model_ids: list[str]) -> None
     if not clean or not model_ids:
         return
     try:
-        cache = read_model_cache()
-        cache[clean] = list(model_ids)
         path = _model_cache_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        with file_lock(path.with_suffix(".lock")):
+            cache = read_model_cache()
+            cache[clean] = list(model_ids)
+            atomic_write_json(path, cache)
     except Exception:
         pass
 

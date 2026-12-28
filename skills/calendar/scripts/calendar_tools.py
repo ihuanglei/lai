@@ -441,20 +441,32 @@ def calendar_countdown(target_date: str, label: str = "") -> dict[str, Any]:
     workdays = 0
     if delta_days != 0:
         step = 1 if delta_days > 0 else -1
-        years_needed = {today.year, target.year}
-        holiday_map: dict[str, dict[str, Any]] = {}
-        for y in years_needed:
-            holiday_map.update(_holiday_lookup(y))
-        cur = today
-        while cur != target:
-            cur += datetime.timedelta(days=step)
-            h_entry = holiday_map.get(cur.isoformat())
-            if h_entry is not None:
-                is_work = not h_entry["is_off_day"]
-            else:
-                is_work = cur.weekday() < 5
-            if is_work:
-                workdays += step
+        abs_days = abs(delta_days)
+        if abs_days > 366 * 10:
+            # Mathematical weekday estimate for very distant dates (>10 years) to avoid huge loops
+            full_weeks, rem_days = divmod(abs_days, 7)
+            workdays = full_weeks * 5
+            cur = today
+            for _ in range(rem_days):
+                cur += datetime.timedelta(days=step)
+                if cur.weekday() < 5:
+                    workdays += 1
+            workdays *= step
+        else:
+            start_y, end_y = min(today.year, target.year), max(today.year, target.year)
+            holiday_map: dict[str, dict[str, Any]] = {}
+            for y in range(start_y, end_y + 1):
+                holiday_map.update(_holiday_lookup(y))
+            cur = today
+            while cur != target:
+                cur += datetime.timedelta(days=step)
+                h_entry = holiday_map.get(cur.isoformat())
+                if h_entry is not None:
+                    is_work = not h_entry["is_off_day"]
+                else:
+                    is_work = cur.weekday() < 5
+                if is_work:
+                    workdays += step
 
     lunar = solar_to_lunar(target)
     return {

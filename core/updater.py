@@ -121,9 +121,10 @@ def apply_update(repo_dir: Path = PROJECT_ROOT) -> dict[str, Any]:
         return {**check, "status": "dirty"}
 
     old_version = check["version"]
-    pull = _run_git(["pull", "--ff-only"], repo_dir, timeout=60)
+    upstream = check["upstream"]
+    pull = _run_git(["merge", "--ff-only", upstream], repo_dir, timeout=60)
     if pull.returncode != 0:
-        err = (pull.stderr or pull.stdout or "git pull --ff-only failed").strip()
+        err = (pull.stderr or pull.stdout or f"git merge --ff-only {upstream} failed").strip()
         return {**check, "status": "error", "error": err}
 
     new_version = get_version(repo_dir)

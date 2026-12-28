@@ -54,13 +54,16 @@ if (Test-Path $gitDir) {
         Write-Warn "Uncommitted changes detected in $InstallDir; skipping git pull."
     } else {
         & git -C $InstallDir fetch --tags origin $Branch
+        if ($LASTEXITCODE -ne 0) { throw "git fetch failed with exit code $LASTEXITCODE" }
         & git -C $InstallDir pull --ff-only origin $Branch
+        if ($LASTEXITCODE -ne 0) { throw "git pull failed with exit code $LASTEXITCODE" }
     }
 } elseif (Test-Path $InstallDir) {
     throw "$InstallDir already exists and is not a Git repository. Set `$env:LAI_HOME or remove it first."
 } else {
     Write-Info "Cloning LAI into $InstallDir..."
     & git clone --branch $Branch $RepoUrl $InstallDir
+    if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit code $LASTEXITCODE" }
 }
 
 # 3. Create .venv and install Python dependencies
@@ -70,17 +73,19 @@ $venvPip = Join-Path $venvDir "Scripts\pip.exe"
 if (-not (Test-Path $venvPy)) {
     Write-Info "Creating Python virtual environment ($venvDir)..."
     & $pyCmd -m venv $venvDir
+    if ($LASTEXITCODE -ne 0) { throw "python -m venv failed with exit code $LASTEXITCODE" }
 }
 
 Write-Info "Installing Python dependencies..."
 & $venvPip install --quiet -r (Join-Path $InstallDir "requirements.txt")
+if ($LASTEXITCODE -ne 0) { throw "pip install failed with exit code $LASTEXITCODE" }
 
-# 4. Install global `lai.cmd` wrapper (works in PowerShell and cmd.exe)
+# 4. Install global `lai.cmd` wrapper (works in PowerShell and cmd.exe, supports Unicode paths)
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $wrapper = Join-Path $BinDir "lai.cmd"
 $ps1Path = Join-Path $InstallDir "lai.ps1"
-$wrapperContent = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$ps1Path`" %*`r`n"
-Set-Content -Path $wrapper -Value $wrapperContent -Encoding Ascii
+$wrapperContent = "@echo off`r`nchcp 65001 >nul`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$ps1Path`" %*`r`n"
+[System.IO.File]::WriteAllText($wrapper, $wrapperContent, (New-Object System.Text.UTF8Encoding($false)))
 
 # 5. Ensure BinDir is on the user's persistent PATH
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

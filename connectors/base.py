@@ -294,11 +294,20 @@ class ChannelBridge:
         self._sessions: dict[str, ChatSession] = {}
         self._session_models: dict[str, str] = {}
         self._sessions_lock = threading.Lock()
-        self._inference_lock = threading.Lock()
+        self._chat_locks: dict[str, threading.Lock] = {}
+        self._chat_locks_guard = threading.Lock()
         self._pending: dict[str, _PendingInteraction] = {}
         self._pending_lock = threading.Lock()
         self._seen_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._seen_lock = threading.Lock()
+
+    def _get_chat_lock(self, chat_id: str) -> threading.Lock:
+        with self._chat_locks_guard:
+            lk = self._chat_locks.get(chat_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._chat_locks[chat_id] = lk
+            return lk
 
     def set_local_daemon_pipe_provider(self, provider: Callable[[], Any] | None) -> None:
         """Register an in-process shared daemon pipe provider used only by daemon-backed models."""
@@ -413,11 +422,14 @@ class ChannelBridge:
         if self._is_duplicate(msg.message_id):
             return ""
         if not self._is_authorized(msg):
-            self.callbacks.send_text(
-                msg.chat_id,
-                f"⛔ 当前账号未在白名单中（user_id: `{msg.user_id}`）。",
-                msg.reply_to_id,
-            )
+            try:
+                self.callbacks.send_text(
+                    msg.chat_id,
+                    f"⛔ 当前账号未在白名单中（user_id: `{msg.user_id}`）。",
+                    msg.reply_to_id,
+                )
+            except Exception as exc:
+                append_error_log("connector.send_text", str(exc), traceback.format_exc())
             return ""
 
         # Route replies to an active confirmation / ask_user prompt without acquiring the inference lock
@@ -446,11 +458,17 @@ class ChannelBridge:
             reply_to_id=msg.reply_to_id,
         )
 
-        with self._inference_lock:
+        with self._get_chat_lock(msg.chat_id):
             session = self.get_session(msg.chat_id)
             try:
                 if text.startswith("/"):
                     handled, _ = commands.dispatch(session, ui, text)
+                    # Keep connector chats following the global active model and daemon pipe proxy
+                    if text.split(None, 1)[0].lower() in ("/model", "/colab"):
+                        with self._sessions_lock:
+                            session.model_profile = ""
+                            self._session_models.pop(msg.chat_id, None)
+                            self._sync_session_backend(msg.chat_id, session)
                     reply_body = "\n\n".join(ui.notices).strip()
                     if not handled:
                         reply_body = f"未知命令 `{text}`，输入 `/help` 查看全部可用命令。"
@@ -480,10 +498,22 @@ class ChannelBridge:
                 return final_text
             except Exception:
                 pass
-        self.callbacks.send_text(msg.chat_id, final_text, msg.reply_to_id)
+        try:
+            self.callbacks.send_text(msg.chat_id, final_text, msg.reply_to_id)
+        except Exception as exc:
+            append_error_log("connector.send_text", str(exc), traceback.format_exc())
         return final_text
 
     def close(self) -> None:
+        with self._sessions_lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+            self._session_models.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
         if self._shared_pipe is not None:
             try:
                 self._shared_pipe.close()

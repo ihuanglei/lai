@@ -261,8 +261,15 @@ class ConnectorsTest(unittest.TestCase):
         self.assertIsNotNone(reg.get_tool("chat_send_message"))
         self.assertTrue(reg.get_tool("chat_send_message").requires_confirm)
 
-        f = self.tmp_path / "summary.md"
+        from core.workspace import get_workspace_dir
+
+        f = get_workspace_dir() / "summary.md"
         f.write_text("# hi\n", encoding="utf-8")
+
+        outside = self.tmp_path / "outside.txt"
+        outside.write_text("secret\n", encoding="utf-8")
+        secret_file = get_workspace_dir() / ".secrets.json"
+        secret_file.write_text("{}\n", encoding="utf-8")
 
         with patch.object(conn_mgr, "create_connector", return_value=FakeConnector()):
             res_msg = json.loads(
@@ -277,6 +284,17 @@ class ConnectorsTest(unittest.TestCase):
             )
             self.assertEqual(res_file["status"], "sent")
             self.assertEqual(res_file["filename"], "summary.md")
+            self.assertEqual(len(sent_files), 1)
+
+            # Out-of-workspace and sensitive files must be rejected by the send_file sandbox guard
+            res_out = json.loads(
+                reg.execute("chat_send_file", {"platform": "feishu", "file_path": str(outside)})
+            )
+            self.assertIn("error", res_out)
+            res_sec = json.loads(
+                reg.execute("chat_send_file", {"platform": "feishu", "file_path": str(secret_file)})
+            )
+            self.assertIn("error", res_sec)
             self.assertEqual(len(sent_files), 1)
 
 

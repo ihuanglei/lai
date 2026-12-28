@@ -318,6 +318,10 @@ class AgentEngine:
         self.session.ensure_current_date()
         ctx.step += 1
 
+        if ctx.cancel_event.is_set():
+            ctx.aborted = True
+            return False
+
         for hook in self.hooks:
             hook.on_post_step(ctx)
 
@@ -325,18 +329,20 @@ class AgentEngine:
 
     def _run_wrapup_summary(self, ctx: TurnContext) -> None:
         """Request one final tool-free wrap-up summary after the user chooses Summarize."""
-        self.session.messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "【系统提示】用户要求先停止继续调用工具。当前已禁用工具，"
-                    "请不要再尝试调用工具或输出任何 `<tool_call>` 标签；"
-                    "请直接根据上面已查到的信息，向用户简洁总结目前进展与结果。"
-                ),
-            }
-        )
-        reply, thought_text, _, ok, err_msg = self._call_remote_with_recovery(ctx, tools=None)
-        self.session.messages.pop()
+        wrapup_msg = {
+            "role": "user",
+            "content": (
+                "【系统提示】用户要求先停止继续调用工具。当前已禁用工具，"
+                "请不要再尝试调用工具或输出任何 `<tool_call>` 标签；"
+                "请直接根据上面已查到的信息，向用户简洁总结目前进展与结果。"
+            ),
+        }
+        self.session.messages.append(wrapup_msg)
+        try:
+            reply, thought_text, _, ok, err_msg = self._call_remote_with_recovery(ctx, tools=None)
+        finally:
+            if self.session.messages and self.session.messages[-1] is wrapup_msg:
+                self.session.messages.pop()
         if not ok and err_msg:
             ctx.last_error = err_msg
         if ok:
@@ -357,6 +363,8 @@ class AgentEngine:
                 fn_args = json.loads(fn_args)
             except json.JSONDecodeError:
                 fn_args = {}
+        if not isinstance(fn_args, dict):
+            fn_args = {}
 
         tool_spec = self.session.registry.get_tool(fn_name)
         tool_label = self.session.registry.tool_display_name(fn_name, fn_args)
@@ -380,9 +388,22 @@ class AgentEngine:
         """
         parsed_calls = [self._parse_tool_call(raw) for raw in tool_calls]
 
+        def _append_cancelled_tool_results(start_idx: int = 0) -> None:
+            """Ensure every tool_call in the assistant message gets a matching tool response."""
+            cancelled_payload = json.dumps({"error": "cancelled"}, ensure_ascii=False)
+            for rem in parsed_calls[start_idx:]:
+                self.session.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_name": rem.name,
+                        "content": cancelled_payload,
+                    }
+                )
+
         # Phase 1: Announce tool starts and run pre-execute hooks (e.g. confirmation prompts) sequentially
         for call_ctx in parsed_calls:
             if ctx.cancel_event.is_set():
+                _append_cancelled_tool_results(0)
                 return True
             self.ui.on_event(
                 ToolStartEvent(
@@ -440,6 +461,7 @@ class AgentEngine:
         else:
             for idx in non_interactive_indices:
                 if ctx.cancel_event.is_set():
+                    _append_cancelled_tool_results(0)
                     return True
                 c = parsed_calls[idx]
                 raw_outputs[idx] = self.ui.run_with_progress(
@@ -449,6 +471,9 @@ class AgentEngine:
 
         # Phase 3: Run interactive tools sequentially, invoke post-execute hooks, and record messages in order
         for idx, call_ctx in enumerate(parsed_calls):
+            if ctx.cancel_event.is_set():
+                _append_cancelled_tool_results(idx)
+                return True
             args_pretty = json.dumps(call_ctx.arguments, ensure_ascii=False)
             if call_ctx.approved:
                 if call_ctx.interactive:
@@ -502,6 +527,7 @@ class AgentEngine:
                     if isinstance(parsed, dict) and (
                         parsed.get("cancelled") is True or parsed.get("status") == "cancelled"
                     ):
+                        _append_cancelled_tool_results(idx + 1)
                         return True
                 except Exception:
                     pass

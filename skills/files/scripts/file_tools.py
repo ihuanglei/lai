@@ -93,13 +93,20 @@ def _invoke_worker(action: str, args: dict[str, Any]) -> dict[str, Any]:
     else:
         cmd = [sys.executable, str(WORKER_SCRIPT)]
 
-    proc = subprocess.run(
-        cmd,
-        input=json.dumps(payload, ensure_ascii=False),
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    worker_env = {**os.environ, "PYTHONUTF8": "1"}
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=worker_env,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "文件操作超时（30s）"}
 
     out = (proc.stdout or "").strip()
     if out:

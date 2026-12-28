@@ -6,6 +6,7 @@ import contextvars
 import importlib.util
 import json
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -142,6 +143,7 @@ class SkillRegistry:
     def __init__(self, skills_dir: Path | None = None) -> None:
         self._explicit_dir = skills_dir is not None
         self.skills_dir = skills_dir if skills_dir is not None else (PROJECT_ROOT / "skills")
+        self._lock = threading.RLock()
         self.skills: list[SkillMeta] = []
         self._skill_map: dict[str, SkillMeta] = {}
         self._active_tools: dict[str, ToolSpec] = {}
@@ -342,18 +344,23 @@ class SkillRegistry:
         return False, None
 
     def _activate_single(self, skill: SkillMeta) -> None:
-        if skill.activated:
-            return
-        _, body = _parse_frontmatter(skill.skill_md_path.read_text(encoding="utf-8"))
-        skill.instructions = body
-        entry_file = self._resolve_entry_file(skill)
-        if entry_file is not None:
-            skill.tools = self._load_tools_module(entry_file, skill)
-            for tool in skill.tools:
-                self._active_tools[tool.name] = tool
-        skill.activated = True
+        with self._lock:
+            if skill.activated:
+                return
+            _, body = _parse_frontmatter(skill.skill_md_path.read_text(encoding="utf-8"))
+            skill.instructions = body
+            entry_file = self._resolve_entry_file(skill)
+            if entry_file is not None:
+                skill.tools = self._load_tools_module(entry_file, skill)
+                for tool in skill.tools:
+                    self._active_tools[tool.name] = tool
+            skill.activated = True
 
     def activate(self, skill_name: str, _visited: set[str] | None = None) -> dict[str, Any]:
+        with self._lock:
+            return self._activate_locked(skill_name, _visited=_visited)
+
+    def _activate_locked(self, skill_name: str, _visited: set[str] | None = None) -> dict[str, Any]:
         skill = self._skill_map.get(skill_name)
         if skill is None:
             available = [s.name for s in self.skills]
@@ -488,18 +495,20 @@ class SkillRegistry:
         )
 
     def ollama_tools(self) -> list[dict[str, Any]]:
-        schemas = [self._meta_ask_user_tool().to_ollama_schema()]
-        if self.skills:
-            schemas.append(self._meta_load_skill_tool().to_ollama_schema())
-        schemas.extend(tool.to_ollama_schema() for tool in self._active_tools.values())
-        return schemas
+        with self._lock:
+            schemas = [self._meta_ask_user_tool().to_ollama_schema()]
+            if self.skills:
+                schemas.append(self._meta_load_skill_tool().to_ollama_schema())
+            schemas.extend(tool.to_ollama_schema() for tool in list(self._active_tools.values()))
+            return schemas
 
     def get_tool(self, name: str) -> ToolSpec | None:
-        if name == "ask_user":
-            return self._meta_ask_user_tool()
-        if name == "load_skill" and self.skills:
-            return self._meta_load_skill_tool()
-        return self._active_tools.get(name)
+        with self._lock:
+            if name == "ask_user":
+                return self._meta_ask_user_tool()
+            if name == "load_skill" and self.skills:
+                return self._meta_load_skill_tool()
+            return self._active_tools.get(name)
 
     def skill_display_name(self, skill_name: str) -> str:
         """Resolve a skill's friendly display title, falling back to its machine name."""

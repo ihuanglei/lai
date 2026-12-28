@@ -38,13 +38,30 @@ class TextualUIAdapter(UIAdapter):
 
     def __init__(self, app: LaiTuiApp) -> None:
         self._app = app
+        self._modal_lock = threading.Lock()
+        self._pending_modals: set[threading.Event] = set()
 
     def _call_ui(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if getattr(self._app, "_unmounted", False):
+            return None
         if threading.get_ident() == self._app.ui_thread_id:
             return fn(*args, **kwargs)
-        return self._app.call_from_thread(fn, *args, **kwargs)
+        try:
+            return self._app.call_from_thread(fn, *args, **kwargs)
+        except RuntimeError:
+            return None
+
+    def cancel_pending_modals(self) -> None:
+        """Unblock any worker threads waiting on modal dialogs (e.g. during app exit)."""
+        with self._modal_lock:
+            waiters = list(self._pending_modals)
+            self._pending_modals.clear()
+        for ev in waiters:
+            ev.set()
 
     def _show_modal(self, modal: Any) -> Any:
+        if getattr(self._app, "_unmounted", False):
+            return None
         done = threading.Event()
         result_box: dict[str, Any] = {}
 
@@ -52,9 +69,23 @@ class TextualUIAdapter(UIAdapter):
             result_box["value"] = value
             done.set()
 
-        self._call_ui(self._app.push_screen, modal, _on_dismiss)
-        done.wait()
-        return result_box.get("value")
+        with self._modal_lock:
+            self._pending_modals.add(done)
+        try:
+            if getattr(self._app, "_unmounted", False):
+                return None
+            if threading.get_ident() == self._app.ui_thread_id:
+                self._app.push_screen(modal, _on_dismiss)
+            else:
+                try:
+                    self._app.call_from_thread(self._app.push_screen, modal, _on_dismiss)
+                except RuntimeError:
+                    return None
+            done.wait()
+            return result_box.get("value")
+        finally:
+            with self._modal_lock:
+                self._pending_modals.discard(done)
 
     def on_event(self, event: Any) -> None:
         if isinstance(event, InfoEvent):

@@ -67,10 +67,10 @@ info "Installing Python dependencies..."
 # 4. Install global `lai` command wrapper
 mkdir -p "$BIN_DIR"
 WRAPPER="${BIN_DIR}/lai"
-cat > "$WRAPPER" <<EOF
-#!/usr/bin/env bash
-exec "${INSTALL_DIR}/lai.sh" "\$@"
-EOF
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'exec %q "$@"\n' "${INSTALL_DIR}/lai.sh"
+} > "$WRAPPER"
 chmod +x "$WRAPPER"
 
 VERSION="$(PYTHONPATH="$INSTALL_DIR" "${INSTALL_DIR}/.venv/bin/python" -c 'from core import get_version; print(get_version())' 2>/dev/null || true)"

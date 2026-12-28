@@ -201,12 +201,16 @@ def _prompt_and_save_credential(
         db_path = values.get("sqlite_path", "").strip()
         if not db_path:
             return {"status": "cancelled", "reason": "未填写 SQLite 文件路径"}
-        abs_p = str(Path(db_path).expanduser().resolve())
-        url = f"sqlite:////{abs_p.lstrip('/')}"
+        resolved_posix = Path(db_path).expanduser().resolve().as_posix()
+        encoded_posix = urllib.parse.quote(resolved_posix.lstrip("/"), safe="/:")
+        url = f"sqlite:////{encoded_posix}"
     elif chosen_type in ("mysql", "postgres", "postgresql"):
         port_fallback = "3306" if chosen_type == "mysql" else "5432"
         host = values.get("host", "").strip() or "127.0.0.1"
-        port = values.get("port", "").strip() or port_fallback
+        port_raw = values.get("port", "").strip() or port_fallback
+        if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
+            return {"status": "cancelled", "reason": f"端口号无效（需为 1-65535 整数）: {port_raw}"}
+        port = port_raw
         database = values.get("database", "").strip()
         user = values.get("user", "").strip()
         pwd = values.get("password", "")

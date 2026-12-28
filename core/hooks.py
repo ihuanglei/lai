@@ -146,7 +146,12 @@ class CompactionHook(LoopHook):
         ctx_size = ctx.session.effective_ctx_size()
         chars_before = ctx.session.total_chars()
         if chars_before >= auto_compact_threshold(ctx_size):
-            compact_res = compact_session(ctx.session, ctx.ui, manual=False)
+            compact_res = compact_session(
+                ctx.session,
+                ctx.ui,
+                manual=False,
+                cancel_event=ctx.cancel_event,
+            )
             if compact_res.compacted:
                 self._emit_compact_divider(ctx, compact_res)
 
@@ -165,7 +170,13 @@ class CompactionHook(LoopHook):
         low = error.lower()
         if not any(marker in low for marker in _CONTEXT_OVERFLOW_MARKERS):
             return False
-        compact_res = compact_session(ctx.session, ctx.ui, keep_recent_turns=1, manual=False)
+        compact_res = compact_session(
+            ctx.session,
+            ctx.ui,
+            keep_recent_turns=1,
+            manual=False,
+            cancel_event=ctx.cancel_event,
+        )
         if compact_res.compacted:
             self._emit_compact_divider(ctx, compact_res)
             return True

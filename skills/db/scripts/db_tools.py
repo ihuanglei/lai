@@ -91,12 +91,15 @@ def connect_db(db_url: str) -> tuple[str, Any]:
         # sqlite:///./demo.db -> ./demo.db ; sqlite:////abs/path.db -> /abs/path.db
         db_path = urllib.parse.unquote(parsed.path or "")
         if db_url.startswith("sqlite:////"):
-            db_path = "/" + db_path.lstrip("/")
+            stripped = db_path.lstrip("/")
+            # Preserve Windows drive-letter paths (e.g. C:/path/demo.db) without leading '/'
+            db_path = stripped if (len(stripped) >= 2 and stripped[1] == ":") else ("/" + stripped)
         elif db_path.startswith("/"):
             db_path = db_path[1:]
         if not db_path:
             raise ValueError(f"无效的 SQLite 路径: {db_url}")
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        encoded_path = urllib.parse.quote(db_path, safe="/:\\")
+        conn = sqlite3.connect(f"file:{encoded_path}?mode=ro", uri=True, timeout=10)
         return "sqlite", conn
 
     if scheme.startswith("mysql"):
@@ -133,14 +136,22 @@ def connect_db(db_url: str) -> tuple[str, Any]:
                 raise RuntimeError(
                     "连接 PostgreSQL 需要在本地 `.venv` 安装驱动：`.venv/bin/pip install psycopg[binary]`"
                 ) from exc
-        conn = driver.connect(db_url, connect_timeout=10)
+        normalized_url = (
+            "postgresql://" + db_url.split("://", 1)[1]
+            if scheme.startswith("postgresql+") and "://" in db_url
+            else db_url
+        )
+        conn = driver.connect(normalized_url, connect_timeout=10)
         # Enforce read-only transactions at the PostgreSQL session level
         try:
             with conn.cursor() as cur:
                 cur.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
             conn.commit()
         except Exception:
-            pass
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         return "postgres", conn
 
     raise ValueError(f"暂不支持的数据库协议: {scheme}（支持 sqlite / mysql / postgresql）")
@@ -239,7 +250,8 @@ def db_describe_table(table_name: str, conn: str = "") -> dict[str, Any]:
                 for r in cur.fetchall()
             ]
         elif kind == "mysql":
-            cur.execute(f"SHOW FULL COLUMNS FROM `{safe_name}`")
+            quoted_mysql = ".".join(f"`{part}`" for part in safe_name.split(".") if part)
+            cur.execute(f"SHOW FULL COLUMNS FROM {quoted_mysql}")
             cols = [
                 {
                     "name": r[0],

@@ -24,7 +24,7 @@ _TODO_LINE_RE = re.compile(
     r"(?P<rest>.+?)\s*$"
 )
 _DONE_DATE_RE = re.compile(r"\s*\(done:\s*(\d{4}-\d{2}-\d{2})\)\s*$")
-_TAG_RE = re.compile(r"(?:^|\s)#([\w\u4e00-\u9fff-]+)")
+_TAG_RE = re.compile(r"(?:^|\s)#([^\W\d_][\w\u4e00-\u9fff-]*)")
 
 
 class TodoItem:
@@ -147,14 +147,27 @@ def _format_todo_line(item: TodoItem) -> str:
 
 
 def _save_todos(path: Path, items: list[TodoItem]) -> None:
+    from core.fs import atomic_write_text
+
     path.parent.mkdir(parents=True, exist_ok=True)
+    preserved_extra: list[str] = []
+    if path.is_file():
+        header_lines = set(TODO_HEADER.splitlines())
+        for raw_ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if _TODO_LINE_RE.match(raw_ln):
+                continue
+            if raw_ln in header_lines:
+                continue
+            if raw_ln.strip():
+                preserved_extra.append(raw_ln)
     lines = [TODO_HEADER]
+    if preserved_extra:
+        lines.extend(preserved_extra)
+        lines.append("")
     for item in items:
         lines.append(_format_todo_line(item))
     content = "\n".join(lines).rstrip() + "\n"
-    tmp = path.with_suffix(".md.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_text(path, content)
 
 
 def _serialize_item(item: TodoItem, today: datetime.date) -> dict[str, Any]:
@@ -236,28 +249,35 @@ def todo_add(
     if not clean_title:
         raise ValueError("待办内容不能为空。")
 
+    from core.fs import file_lock
+
     path = get_todo_file()
-    items = _load_todos(path)
-    next_id = max((it.id for it in items), default=0) + 1
+    with file_lock(path.with_suffix(".lock")):
+        items = _load_todos(path)
+        next_id = max((it.id for it in items), default=0) + 1
 
-    # Extract any inline #tags from the title and merge with explicit `tags`
-    inline_tags = _TAG_RE.findall(clean_title)
-    clean_body = _TAG_RE.sub("", clean_title).strip() or clean_title
-    merged_tags = _normalize_tags(tags)
-    for itag in inline_tags:
-        if itag not in merged_tags:
-            merged_tags.append(itag)
+        # Extract any inline #tags from the title and merge with explicit `tags`
+        inline_tags = _TAG_RE.findall(clean_title)
+        stripped_body = _TAG_RE.sub("", clean_title).strip()
+        clean_body = stripped_body or clean_title
+        merged_tags = _normalize_tags(tags)
+        for itag in inline_tags:
+            if itag not in merged_tags:
+                merged_tags.append(itag)
+        # Avoid duplicating tags that remain verbatim in clean_body (e.g., tag-only titles)
+        if not stripped_body:
+            merged_tags = [tg for tg in merged_tags if f"#{tg}" not in clean_body]
 
-    item = TodoItem(
-        id=next_id,
-        title=clean_body,
-        done=False,
-        priority=_normalize_priority(priority),
-        due=_normalize_due(due),
-        tags=merged_tags,
-    )
-    items.append(item)
-    _save_todos(path, items)
+        item = TodoItem(
+            id=next_id,
+            title=clean_body,
+            done=False,
+            priority=_normalize_priority(priority),
+            due=_normalize_due(due),
+            tags=merged_tags,
+        )
+        items.append(item)
+        _save_todos(path, items)
     return {
         "status": "added",
         "file": str(path),
@@ -267,16 +287,19 @@ def todo_add(
 
 def todo_complete(task_id: int, done: bool = True) -> dict[str, Any]:
     """Mark a TODO item as done (or reopen it if `done=False`)."""
-    path = get_todo_file()
-    items = _load_todos(path)
-    tid = int(task_id)
-    target = next((it for it in items if it.id == tid), None)
-    if target is None:
-        raise LookupError(f"未找到编号为 #{tid} 的待办事项。")
+    from core.fs import file_lock
 
-    target.done = bool(done)
-    target.done_date = datetime.date.today().isoformat() if target.done else ""
-    _save_todos(path, items)
+    path = get_todo_file()
+    with file_lock(path.with_suffix(".lock")):
+        items = _load_todos(path)
+        tid = int(task_id)
+        target = next((it for it in items if it.id == tid), None)
+        if target is None:
+            raise LookupError(f"未找到编号为 #{tid} 的待办事项。")
+
+        target.done = bool(done)
+        target.done_date = datetime.date.today().isoformat() if target.done else ""
+        _save_todos(path, items)
     return {
         "status": "completed" if target.done else "reopened",
         "file": str(path),
@@ -286,15 +309,18 @@ def todo_complete(task_id: int, done: bool = True) -> dict[str, Any]:
 
 def todo_remove(task_id: int) -> dict[str, Any]:
     """Remove a TODO item by ID from `.lai/TODO.md`."""
-    path = get_todo_file()
-    items = _load_todos(path)
-    tid = int(task_id)
-    target = next((it for it in items if it.id == tid), None)
-    if target is None:
-        raise LookupError(f"未找到编号为 #{tid} 的待办事项。")
+    from core.fs import file_lock
 
-    items = [it for it in items if it.id != tid]
-    _save_todos(path, items)
+    path = get_todo_file()
+    with file_lock(path.with_suffix(".lock")):
+        items = _load_todos(path)
+        tid = int(task_id)
+        target = next((it for it in items if it.id == tid), None)
+        if target is None:
+            raise LookupError(f"未找到编号为 #{tid} 的待办事项。")
+
+        items = [it for it in items if it.id != tid]
+        _save_todos(path, items)
     return {
         "status": "removed",
         "file": str(path),

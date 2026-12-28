@@ -180,12 +180,15 @@ class ExportCardWidget(Vertical):
 
     @on(Button.Pressed)
     def _on_action(self, event: Button.Pressed) -> None:
-        if event.button.id == "exp-open":
-            open_local_file(self._file_path)
-            self.app.notify(t("cmd.open.opened", name=self._file_path.name))
-        elif event.button.id == "exp-dl":
-            dest = copy_to_downloads(self._file_path)
-            self.app.notify(t("cmd.open.saved_dl", name=dest.name))
-        elif event.button.id == "exp-finder":
-            reveal_local_file(self._file_path)
-            self.app.notify(t("cmd.open.revealed", name=self._file_path.name))
+        try:
+            if event.button.id == "exp-open":
+                open_local_file(self._file_path)
+                self.app.notify(t("cmd.open.opened", name=self._file_path.name))
+            elif event.button.id == "exp-dl":
+                dest = copy_to_downloads(self._file_path)
+                self.app.notify(t("cmd.open.saved_dl", name=dest.name))
+            elif event.button.id == "exp-finder":
+                reveal_local_file(self._file_path)
+                self.app.notify(t("cmd.open.revealed", name=self._file_path.name))
+        except Exception as exc:
+            self.app.notify(str(exc) or exc.__class__.__name__, severity="error")

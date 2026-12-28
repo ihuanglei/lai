@@ -187,6 +187,7 @@ def _search_with_rg(
     matches: list[dict[str, Any]] = []
     truncated = False
     assert proc.stdout is not None
+    err_text = ""
     try:
         for line in proc.stdout:
             line = line.strip()
@@ -221,14 +222,27 @@ def _search_with_rg(
             )
     finally:
         try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        if not truncated and proc.stderr is not None:
+            try:
+                err_text = proc.stderr.read().strip()
+            except Exception:
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+        try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=2)
 
     if not truncated and proc.returncode not in (0, 1):
-        err = (proc.stderr.read() if proc.stderr else "").strip()
-        raise RuntimeError(err or f"rg failed with exit code {proc.returncode}")
+        raise RuntimeError(err_text or f"rg failed with exit code {proc.returncode}")
     return matches, truncated
 
 
@@ -275,13 +289,15 @@ def _search_with_grep(
     matches: list[dict[str, Any]] = []
     truncated = False
     assert proc.stdout is not None
+    grep_line_re = re.compile(r"^(.+?):(\d+):(.*)$")
+    err_text = ""
     try:
         for raw_line in proc.stdout:
             raw_line = raw_line.rstrip("\r\n")
-            parts = raw_line.split(":", 2)
-            if len(parts) < 3 or not parts[1].isdigit():
+            m = grep_line_re.match(raw_line)
+            if not m:
                 continue
-            file_str, lineno_str, text = parts
+            file_str, lineno_str, text = m.group(1), m.group(2), m.group(3)
             rel = _validate_match_path(Path(file_str), root, glob_pattern)
             if rel is None:
                 continue
@@ -300,14 +316,27 @@ def _search_with_grep(
             )
     finally:
         try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        if not truncated and proc.stderr is not None:
+            try:
+                err_text = proc.stderr.read().strip()
+            except Exception:
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+        try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=2)
 
     if not truncated and proc.returncode not in (0, 1):
-        err = (proc.stderr.read() if proc.stderr else "").strip()
-        raise RuntimeError(err or f"grep failed with exit code {proc.returncode}")
+        raise RuntimeError(err_text or f"grep failed with exit code {proc.returncode}")
     return matches, truncated
 
 
@@ -450,13 +479,20 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
 
         items: list[dict[str, Any]] = []
         for entry in sorted(target_dir.rglob("*")):
-            if _is_hidden_rel(entry.relative_to(root)):
+            if entry.is_symlink():
+                continue
+            rel = _validate_match_path(entry, root, "")
+            if rel is None:
                 continue
             if entry.is_file():
+                try:
+                    size_bytes = entry.stat().st_size
+                except OSError:
+                    continue
                 items.append(
                     {
-                        "path": str(entry.relative_to(root)),
-                        "size_bytes": entry.stat().st_size,
+                        "path": rel.as_posix(),
+                        "size_bytes": size_bytes,
                     }
                 )
             if len(items) >= 200:

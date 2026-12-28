@@ -46,6 +46,10 @@ class PersistentColabPipe:
         self._daemon_checked_at: float = 0.0
         self._lock = threading.Lock()
         self._connect_lock = threading.Lock()
+        self._io_lock = threading.Lock()
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread: threading.Thread | None = None
+        self._active_sock: socket.socket | None = None
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
         self._closed_intentionally = False
         self.remote_model: str = ""
@@ -71,7 +75,8 @@ class PersistentColabPipe:
         """Continuously drain stderr in a daemon thread to prevent OS pipe buffer deadlocks."""
         if proc.stderr is None:
             return
-        self._stderr_tail.clear()
+        with self._stderr_lock:
+            self._stderr_tail.clear()
         stderr_pipe = proc.stderr
 
         def _reader() -> None:
@@ -79,14 +84,18 @@ class PersistentColabPipe:
                 for line in stderr_pipe:
                     text = line.rstrip("\r\n")
                     if text:
-                        self._stderr_tail.append(text)
+                        with self._stderr_lock:
+                            self._stderr_tail.append(text)
             except Exception:
                 pass
 
-        threading.Thread(target=_reader, daemon=True, name="lai-ssh-stderr").start()
+        th = threading.Thread(target=_reader, daemon=True, name="lai-ssh-stderr")
+        self._stderr_thread = th
+        th.start()
 
     def _recent_stderr(self) -> str:
-        return "\n".join(self._stderr_tail).strip()
+        with self._stderr_lock:
+            return "\n".join(list(self._stderr_tail)).strip()
 
     def connect(
         self,
@@ -175,6 +184,9 @@ class PersistentColabPipe:
                                 proc.wait(timeout=0.5)
                             except Exception:
                                 pass
+                            stderr_th = self._stderr_thread
+                            if stderr_th is not None:
+                                stderr_th.join(timeout=0.5)
                             err = self._recent_stderr()
                             self._cleanup_proc(intentional=False)
                             if timed_out:
@@ -281,6 +293,18 @@ class PersistentColabPipe:
         self._closed_intentionally = True
         self._daemon_info = None
         self._daemon_ssh_alive = False
+        with self._lock:
+            sock = self._active_sock
+            self._active_sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
         if self._proc is not None:
             self._cleanup_proc(intentional=True)
 
@@ -313,22 +337,31 @@ class PersistentColabPipe:
             try:
                 with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=15.0) as sock:
                     sock.settimeout(None)
-                    sock.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-                    with sock.makefile("r", encoding="utf-8", errors="replace") as rfile:
-                        for line in rfile:
-                            if self._closed_intentionally:
-                                return
-                            line = line.strip()
-                            if not line.startswith("{"):
-                                continue
-                            try:
-                                ev = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-                            got_any = True
-                            yield ev
-                            if ev.get("type") in ("done", "error", "status"):
-                                return
+                    with self._lock:
+                        if self._closed_intentionally:
+                            return
+                        self._active_sock = sock
+                    try:
+                        sock.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+                        with sock.makefile("r", encoding="utf-8", errors="replace") as rfile:
+                            for line in rfile:
+                                if self._closed_intentionally:
+                                    return
+                                line = line.strip()
+                                if not line.startswith("{"):
+                                    continue
+                                try:
+                                    ev = json.loads(line)
+                                except json.JSONDecodeError:
+                                    continue
+                                got_any = True
+                                yield ev
+                                if ev.get("type") in ("done", "error", "status"):
+                                    return
+                    finally:
+                        with self._lock:
+                            if self._active_sock is sock:
+                                self._active_sock = None
                     if not got_any:
                         raise ConnectionError(t("pipe.disconnected"))
                     return
@@ -358,23 +391,27 @@ class PersistentColabPipe:
             return progress_runner(t("pipe.fetching_status"), _fetch_daemon)
 
         def _fetch() -> str:
-            proc = self._proc
-            if proc is None or proc.stdout is None:
-                raise RuntimeError(t("pipe.disconnected"))
-            self._send_json(proc, {"cmd": "status"})
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    self._cleanup_proc(intentional=False)
+            with self._io_lock:
+                proc = self._proc
+                if proc is None or proc.stdout is None:
                     raise RuntimeError(t("pipe.disconnected"))
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                ev = json.loads(line)
-                if ev.get("type") == "status":
-                    return str(ev.get("text", ""))
-                if ev.get("type") == "error":
-                    raise RuntimeError(str(ev.get("message", t("pipe.status_failed"))))
+                self._send_json(proc, {"cmd": "status"})
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        self._cleanup_proc(intentional=False)
+                        raise RuntimeError(t("pipe.disconnected"))
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") == "status":
+                        return str(ev.get("text", ""))
+                    if ev.get("type") == "error":
+                        raise RuntimeError(str(ev.get("message", t("pipe.status_failed"))))
 
         return progress_runner(t("pipe.fetching_status"), _fetch)
 
@@ -390,42 +427,43 @@ class PersistentColabPipe:
             )
             return
 
-        for attempt in range(2):
-            self.connect(progress_runner)
-            proc = self._proc
-            if proc is None or proc.stdout is None:
-                if self._closed_intentionally:
-                    return
-                raise RuntimeError(t("pipe.write_failed"))
-            try:
-                self._send_json(proc, payload)
-            except (BrokenPipeError, OSError, ValueError):
-                if self._closed_intentionally:
-                    return
-                self._cleanup_proc(intentional=False)
-                if attempt == 0:
-                    continue
-                raise RuntimeError(t("pipe.write_failed"))
-
-            got_any = False
-            while True:
-                line = proc.stdout.readline()
-                if not line:
+        with self._io_lock:
+            for attempt in range(2):
+                self.connect(progress_runner)
+                proc = self._proc
+                if proc is None or proc.stdout is None:
                     if self._closed_intentionally:
                         return
-                    err = self._recent_stderr()
-                    self._cleanup_proc(intentional=False)
-                    if not got_any and attempt == 0:
-                        break
-                    raise RuntimeError(t("pipe.connection_lost", err=err or "EOF"))
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
+                    raise RuntimeError(t("pipe.write_failed"))
                 try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                got_any = True
-                yield ev
-                if ev.get("type") in ("done", "error"):
-                    return
+                    self._send_json(proc, payload)
+                except (BrokenPipeError, OSError, ValueError):
+                    if self._closed_intentionally:
+                        return
+                    self._cleanup_proc(intentional=False)
+                    if attempt == 0:
+                        continue
+                    raise RuntimeError(t("pipe.write_failed"))
+
+                got_any = False
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        if self._closed_intentionally:
+                            return
+                        err = self._recent_stderr()
+                        self._cleanup_proc(intentional=False)
+                        if not got_any and attempt == 0:
+                            break
+                        raise RuntimeError(t("pipe.connection_lost", err=err or "EOF"))
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    got_any = True
+                    yield ev
+                    if ev.get("type") in ("done", "error"):
+                        return

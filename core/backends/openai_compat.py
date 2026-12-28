@@ -20,6 +20,37 @@ from core.backends.base import (
 from core.i18n import t
 
 
+def _guess_image_mime(b64: str) -> str:
+    """Detect common image MIME types from a raw base64 prefix."""
+    head = b64[:12]
+    if head.startswith("/9j/"):
+        return "image/jpeg"
+    if head.startswith("iVBOR"):
+        return "image/png"
+    if head.startswith("UklGR"):
+        return "image/webp"
+    if head.startswith("R0lGOD"):
+        return "image/gif"
+    return "image/png"
+
+
+def _shutdown_http_response_socket(resp: Any) -> None:
+    """Force-shutdown the underlying raw socket of an active urllib HTTPResponse."""
+    import socket as _socket
+
+    for candidate in (
+        getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None),
+        getattr(getattr(resp, "fp", None), "_sock", None),
+        getattr(resp, "_sock", None),
+    ):
+        if candidate is not None and hasattr(candidate, "shutdown"):
+            try:
+                candidate.shutdown(_socket.SHUT_RDWR)
+            except Exception:
+                pass
+            break
+
+
 def _convert_messages_to_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert internal LAI message history into standard OpenAI Chat Completions format."""
     converted: list[dict[str, Any]] = []
@@ -39,10 +70,11 @@ def _convert_messages_to_openai(messages: list[dict[str, Any]]) -> list[dict[str
                 if text:
                     parts.append({"type": "text", "text": text})
                 for b64 in images:
+                    raw_b64 = str(b64)
                     data_uri = (
-                        str(b64)
-                        if str(b64).startswith("data:")
-                        else f"data:image/png;base64,{b64}"
+                        raw_b64
+                        if raw_b64.startswith("data:")
+                        else f"data:{_guess_image_mime(raw_b64)};base64,{raw_b64}"
                     )
                     parts.append({"type": "image_url", "image_url": {"url": data_uri}})
                 converted.append({"role": "user", "content": parts})
@@ -287,6 +319,7 @@ class OpenAICompatBackend(InferenceBackend):
             resp = self._active_resp
             self._active_resp = None
         if resp is not None:
+            _shutdown_http_response_socket(resp)
             try:
                 resp.close()
             except Exception:
@@ -328,10 +361,17 @@ class OpenAICompatBackend(InferenceBackend):
             return
 
         with self._lock:
+            if self._closed_intentionally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                return
             self._active_resp = resp
 
         think_state: dict[str, Any] = {"in_think": False, "buf": ""}
         tool_acc: dict[int, dict[str, str]] = {}
+        saw_done = False
 
         try:
             for raw_line in resp:
@@ -342,6 +382,7 @@ class OpenAICompatBackend(InferenceBackend):
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
+                    saw_done = True
                     break
                 try:
                     chunk = json.loads(data_str)
@@ -362,7 +403,10 @@ class OpenAICompatBackend(InferenceBackend):
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
-                delta = choices[0].get("delta") or {}
+                choice0 = choices[0] if isinstance(choices[0], dict) else {}
+                if choice0.get("finish_reason"):
+                    saw_done = True
+                delta = choice0.get("delta") or {}
                 if not isinstance(delta, dict):
                     continue
 
@@ -378,7 +422,8 @@ class OpenAICompatBackend(InferenceBackend):
                 for tc in delta_tools:
                     if not isinstance(tc, dict):
                         continue
-                    idx = int(tc.get("index", 0))
+                    raw_idx = tc.get("index")
+                    idx = int(raw_idx) if raw_idx is not None else 0
                     entry = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
                     if tc.get("id"):
                         entry["id"] = str(tc["id"])
@@ -388,6 +433,13 @@ class OpenAICompatBackend(InferenceBackend):
                             entry["name"] += str(fn["name"])
                         if fn.get("arguments"):
                             entry["arguments"] += str(fn["arguments"])
+
+            if self._closed_intentionally:
+                return
+
+            if not saw_done:
+                yield {"type": "error", "message": "Stream ended unexpectedly before completion"}
+                return
 
             yield from _flush_inline_think(think_state)
 
@@ -399,9 +451,10 @@ class OpenAICompatBackend(InferenceBackend):
                     parsed_args: Any = {}
                     if raw_args:
                         try:
-                            parsed_args = json.loads(raw_args)
+                            loaded = json.loads(raw_args)
+                            parsed_args = loaded if isinstance(loaded, dict) else {}
                         except json.JSONDecodeError:
-                            parsed_args = raw_args
+                            parsed_args = {}
                     call_obj: dict[str, Any] = {
                         "function": {"name": entry["name"], "arguments": parsed_args}
                     }

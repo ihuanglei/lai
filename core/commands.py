@@ -446,18 +446,20 @@ def cmd_skills(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         ui.on_event(InfoEvent(t("cmd.skills.empty")))
         return
     lines: list[str] = []
-    for sk in session.registry.skills:
-        state = t("cmd.skills.state_active") if sk.activated else t("cmd.skills.state_lazy")
+    with session.registry._lock:
+        snapshot = [(sk, sk.activated, list(sk.tools)) for sk in list(session.registry.skills)]
+    for sk, is_active, sk_tools in snapshot:
+        state = t("cmd.skills.state_active") if is_active else t("cmd.skills.state_lazy")
         t_list = (
-            ", ".join(tool.name for tool in sk.tools)
-            if sk.activated
+            ", ".join(tool.name for tool in sk_tools)
+            if is_active
             else (sk.entry or t("cmd.skills.domain_label"))
         )
         heading = f"{sk.display_name} ({sk.name})" if (sk.title and sk.title != sk.name) else sk.name
         lines.append(f"• {heading} [{sk.kind} · {state}] — {sk.description}  ({t_list})")
     ui.on_event(
         PanelEvent(
-            title=t("cmd.skills.panel_title", count=len(session.registry.skills)),
+            title=t("cmd.skills.panel_title", count=len(snapshot)),
             body="\n".join(lines),
             transient=True,
         )
@@ -483,8 +485,11 @@ def _run_colab_action(session: ChatSession, ui: UIAdapter, action: str, arg: str
         return
 
     try:
-        backend = session.switch_model("colab", persist_default=True)
-        backend.connect(progress_runner=ui.run_with_progress)
+        backend = session.switch_model(
+            "colab",
+            persist_default=True,
+            connect_runner=ui.run_with_progress,
+        )
         ui.on_event(ModelChangedEvent(model_id=session.active_model_profile))
     except Exception as exc:
         ui.on_event(ErrorEvent(str(exc)))
@@ -519,9 +524,16 @@ def _colab_start(session: ChatSession, ui: UIAdapter, gpu_arg: str) -> None:
     )
     if state == "ready":
         ui.on_event(InfoEvent(t("cmd.start.already_running", session=session.session)))
-        backend = session.switch_model("colab", persist_default=True)
-        backend.connect(progress_runner=ui.run_with_progress)
-        ui.on_event(ModelChangedEvent(model_id=session.active_model_profile))
+        try:
+            session.switch_model(
+                "colab",
+                persist_default=True,
+                connect_runner=ui.run_with_progress,
+            )
+            ui.on_event(ModelChangedEvent(model_id=session.active_model_profile))
+        except Exception as exc:
+            ui.on_event(ErrorEvent(str(exc)))
+            return
         cmd_status(session, ui, "")
         return
     if state == "exists_unready":
@@ -760,8 +772,12 @@ def _configure_provider_key(
 
 def _activate_model_target(session: ChatSession, ui: UIAdapter, target_id: str) -> None:
     try:
-        backend = session.switch_model(target_id, persist_default=True)
-        backend.connect(progress_runner=ui.run_with_progress, timeout=15.0)
+        backend = session.switch_model(
+            target_id,
+            persist_default=True,
+            connect_runner=ui.run_with_progress,
+            connect_timeout=15.0,
+        )
         ui.on_event(ModelChangedEvent(model_id=session.active_model_profile))
     except Exception as exc:
         ui.on_event(ErrorEvent(str(exc)))
@@ -867,11 +883,19 @@ def cmd_model(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         if spec is not None and not spec.requires_api_key:
             ui.on_event(WarningEvent(t("cmd.model.cannot_remove_builtin", name=spec.name)))
             return
+        prev_active = resolve_model_target(session.active_model_profile)
+        prev_pipe_profile = (
+            getattr(session.remote_pipe, "profile_name", "").lower()
+            if session.remote_pipe is not None
+            else ""
+        )
         if not remove_api_key(target):
             ui.on_event(WarningEvent(t("cmd.model.not_found", name=target)))
             return
-        active_resolved = resolve_model_target(session.active_model_profile)
-        if active_resolved is not None and active_resolved[0].name == target.lower():
+        if (
+            (prev_active is not None and prev_active[0].name == target.lower())
+            or prev_pipe_profile == target.lower()
+        ):
             session.clear_model()
             ui.on_event(ModelChangedEvent(model_id=""))
         ui.on_event(InfoEvent(t("cmd.model.removed", name=target)))
@@ -1040,7 +1064,7 @@ def cmd_usage(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(PanelEvent(title=t("cmd.usage.panel_title"), body="\n".join(body_lines), transient=True))
 
 
-@commands.register("/show", "cmd.desc.show", allow_while_busy=True)
+@commands.register("/show", "cmd.desc.show")
 def cmd_show(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     if not session.thinking_history:
         ui.on_event(InfoEvent(t("cmd.show.empty")))

@@ -8,8 +8,10 @@ import os
 import re
 import secrets
 import shlex
+import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,7 @@ from core.backends import (
     resolve_model_target,
     set_active_model_name,
 )
+from core.fs import atomic_write_json, atomic_write_text, file_lock
 from core.i18n import t
 from core.skills import SkillRegistry
 from core.workspace import get_workspace_dir
@@ -281,9 +284,10 @@ def append_local_memory(content: str) -> Path:
     mem_path = get_memory_file()
     mem_path.parent.mkdir(parents=True, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    existing = mem_path.read_text(encoding="utf-8") if mem_path.is_file() else f"{t('memory.header')}\n"
-    block = f"\n- [{ts}] {content.strip()}\n"
-    mem_path.write_text(existing.rstrip("\n") + block, encoding="utf-8")
+    with file_lock(mem_path.with_suffix(".lock")):
+        existing = mem_path.read_text(encoding="utf-8") if mem_path.is_file() else f"{t('memory.header')}\n"
+        block = f"\n- [{ts}] {content.strip()}\n"
+        atomic_write_text(mem_path, existing.rstrip("\n") + block)
     return mem_path
 
 
@@ -347,6 +351,7 @@ class ChatSession:
     last_exported_file: Path | None = None
     session_id: str = field(default_factory=_new_session_id)
     persist: bool = True
+    _pipe_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __post_init__(self) -> None:
         self.refresh_system_prompt(reset_messages=True)
@@ -384,31 +389,61 @@ class ChatSession:
         return BackendContext(session_name=self.session, remote_dir=self.remote_dir)
 
     def get_pipe(self) -> InferenceBackend:
-        if self.remote_pipe is None:
-            target = self.active_model_profile
-            if not target:
-                raise RuntimeError(t("model.none_selected"))
-            self.remote_pipe = create_backend(target, context=self._backend_context())
-        return self.remote_pipe
+        with self._pipe_lock:
+            if self.remote_pipe is None:
+                target = self.active_model_profile
+                if not target:
+                    raise RuntimeError(t("model.none_selected"))
+                self.remote_pipe = create_backend(target, context=self._backend_context())
+            return self.remote_pipe
 
     def clear_model(self) -> None:
         """Clear the active model selection and close any open backend connection."""
         self.close()
         self.model_profile = ""
 
-    def switch_model(self, profile_name: str, *, persist_default: bool = True) -> InferenceBackend:
-        """Hot-switch the active inference backend/model without clearing conversation messages."""
+    def switch_model(
+        self,
+        profile_name: str,
+        *,
+        persist_default: bool = True,
+        connect_runner: Callable[[str, Callable[[], Any]], Any] | None = None,
+        connect_timeout: float | None = None,
+    ) -> InferenceBackend:
+        """Hot-switch the active inference backend/model without clearing conversation messages.
+
+        When `connect_runner` is provided, verifies connectivity on the new backend before
+        persisting the selection or closing the previous backend.
+        """
         raw = (profile_name or "").strip().lower()
         resolved = resolve_model_target(raw)
         if resolved is None:
             raise ValueError(f"Unknown model `{raw}`.")
         canon = canonical_model_id(*resolved)
         new_backend = create_backend(canon, context=self._backend_context())
+        if connect_runner is not None:
+            try:
+                if connect_timeout is not None:
+                    new_backend.connect(progress_runner=connect_runner, timeout=connect_timeout)
+                else:
+                    new_backend.connect(progress_runner=connect_runner)
+            except Exception:
+                try:
+                    new_backend.close()
+                except Exception:
+                    pass
+                raise
         if persist_default:
             set_active_model_name(canon)
-        self.close()
-        self.model_profile = canon
-        self.remote_pipe = new_backend
+        with self._pipe_lock:
+            old_pipe = self.remote_pipe
+            self.model_profile = canon
+            self.remote_pipe = new_backend
+        if old_pipe is not None:
+            try:
+                old_pipe.close()
+            except Exception:
+                pass
         return new_backend
 
     def effective_ctx_size(self) -> int:
@@ -435,12 +470,14 @@ class ChatSession:
                 pass
 
     def close(self) -> None:
-        if self.remote_pipe is not None:
+        with self._pipe_lock:
+            pipe = self.remote_pipe
+            self.remote_pipe = None
+        if pipe is not None:
             try:
-                self.remote_pipe.close()
+                pipe.close()
             except Exception:
                 pass
-            self.remote_pipe = None
 
     def get_latest_export(self) -> Path | None:
         if self.last_exported_file and self.last_exported_file.is_file():
@@ -558,20 +595,11 @@ class ChatSession:
             "chars": sum(len(str(m.get("content", ""))) for m in body),
             "messages": body,
         }
-        serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-
         target = sdir / f"{self.session_id}.json"
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(serialized, encoding="utf-8")
-        os.replace(tmp, target)
+        atomic_write_json(target, payload)
 
         latest = sdir / "latest.json"
-        latest_tmp = sdir / "latest.json.tmp"
-        latest_tmp.write_text(
-            json.dumps({"session_id": self.session_id, "updated_at": now_iso}, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(latest_tmp, latest)
+        atomic_write_json(latest, {"session_id": self.session_id, "updated_at": now_iso})
 
         # Prune oldest session files beyond max_keep
         all_files = sorted(
@@ -668,10 +696,10 @@ class ChatSession:
         return count
 
     def total_chars(self) -> int:
-        return sum(len(str(m.get("content", ""))) for m in self.messages)
+        return sum(len(str(m.get("content", ""))) for m in list(self.messages))
 
     def user_turns(self) -> int:
-        return sum(1 for m in self.messages if m.get("role") == "user")
+        return sum(1 for m in list(self.messages) if m.get("role") == "user")
 
     def save_transcript(self, out_arg: str = "") -> Path:
         if out_arg:

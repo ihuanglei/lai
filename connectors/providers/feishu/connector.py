@@ -71,21 +71,24 @@ def _record_last_peer(user_id: str, chat_id: str) -> None:
     """Remember the latest Feishu user/chat IDs locally so outbound sends work without manual lookup."""
     if not user_id and not chat_id:
         return
+    from core.fs import atomic_write_json, file_lock
+
     path = _feishu_state_file()
-    data: dict[str, str] = {}
-    if path.is_file():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data.update({str(k): str(v) for k, v in loaded.items()})
-        except Exception:
-            pass
-    if user_id:
-        data["last_user_id"] = user_id
-    if chat_id:
-        data["last_chat_id"] = chat_id
     try:
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with file_lock(path.with_suffix(".lock")):
+            data: dict[str, str] = {}
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data.update({str(k): str(v) for k, v in loaded.items()})
+                except Exception:
+                    pass
+            if user_id:
+                data["last_user_id"] = user_id
+            if chat_id:
+                data["last_chat_id"] = chat_id
+            atomic_write_json(path, data)
     except OSError:
         pass
 
@@ -277,6 +280,11 @@ class FeishuConnector(BaseConnector):
         msg_resp = self._client.im.v1.message.create(msg_req)
         if not msg_resp.success():
             raise RuntimeError(f"Feishu file message failed ({msg_resp.code}): {msg_resp.msg}")
+        if caption and caption.strip():
+            try:
+                self.send_message(chat_id, caption.strip())
+            except Exception as exc:
+                append_error_log("feishu.send_file_caption", str(exc))
 
     def _download_image(self, message_id: str, image_key: str) -> Path | None:
         from lark_oapi.api.im.v1 import GetMessageResourceRequest  # type: ignore[import-not-found]
@@ -316,7 +324,7 @@ class FeishuConnector(BaseConnector):
             user_id = str(getattr(sender_id_obj, "open_id", "") or "")
 
             text = ""
-            image_paths: list[Path] = []
+            img_key = ""
             if msg_type == "text":
                 text = clean_feishu_text(raw_content)
             elif msg_type == "image":
@@ -324,57 +332,83 @@ class FeishuConnector(BaseConnector):
                     img_key = str(json.loads(raw_content).get("image_key", ""))
                 except Exception:
                     img_key = ""
-                if img_key:
-                    downloaded = self._download_image(message_id, img_key)
-                    if downloaded is not None:
-                        image_paths.append(downloaded)
             else:
                 return
 
-            if not text and not image_paths:
+            if not text and not img_key:
                 return
 
-            incoming = IncomingMessage(
-                platform="feishu",
-                chat_id=chat_id,
-                user_id=user_id,
-                text=text,
-                message_id=message_id,
-                image_paths=image_paths,
-                reply_to_id=message_id,
-            )
+            def _worker() -> None:
+                try:
+                    image_paths: list[Path] = []
+                    incoming = IncomingMessage(
+                        platform="feishu",
+                        chat_id=chat_id,
+                        user_id=user_id,
+                        text=text,
+                        message_id=message_id,
+                        image_paths=image_paths,
+                        reply_to_id=message_id,
+                    )
+                    authorized = self.bridge._is_authorized(incoming)
+                    if authorized:
+                        if img_key:
+                            downloaded = self._download_image(message_id, img_key)
+                            if downloaded is not None:
+                                image_paths.append(downloaded)
+                            elif not text:
+                                return
+                        print(
+                            f"[feishu] message from user={user_id} chat={chat_id}: {text[:80] or '[image]'}",
+                            flush=True,
+                        )
+                        _record_last_peer(user_id, chat_id)
+                    self.bridge.handle_message(incoming)
+                except Exception as exc:
+                    append_error_log("feishu.worker", str(exc), traceback.format_exc())
 
-            print(f"[feishu] message from user={user_id} chat={chat_id}: {text[:80] or '[image]'}", flush=True)
-            _record_last_peer(user_id, chat_id)
-            threading.Thread(
-                target=self.bridge.handle_message,
-                args=(incoming,),
-                daemon=True,
-            ).start()
+            threading.Thread(target=_worker, daemon=True, name="lai-feishu-msg").start()
         except Exception as exc:
             append_error_log("feishu.on_message", str(exc), traceback.format_exc())
 
     def stop(self) -> None:
         """Mark connector stopped so callbacks are ignored immediately and close underlying WS loop."""
+        import asyncio
+
         self._stopped = True
         ws = self._ws_client
         loop = self._ws_loop
         self._ws_client = None
         self._ws_loop = None
-        if ws is not None:
-            if hasattr(ws, "_auto_reconnect"):
-                try:
-                    setattr(ws, "_auto_reconnect", False)
-                except Exception:
-                    pass
-            conn = getattr(ws, "_conn", None)
-            if loop is not None and not loop.is_closed():
-                try:
-                    if conn is not None and hasattr(conn, "close"):
-                        loop.call_soon_threadsafe(lambda: loop.create_task(conn.close()))
-                    loop.call_soon_threadsafe(loop.stop)
-                except Exception:
-                    pass
+        if ws is not None and hasattr(ws, "_auto_reconnect"):
+            try:
+                setattr(ws, "_auto_reconnect", False)
+            except Exception:
+                pass
+        if loop is not None and not loop.is_closed():
+            async def _graceful_shutdown() -> None:
+                if ws is not None:
+                    disconnect = getattr(ws, "_disconnect", None)
+                    conn = getattr(ws, "_conn", None)
+                    if callable(disconnect):
+                        try:
+                            await disconnect()
+                        except Exception:
+                            pass
+                    elif conn is not None and hasattr(conn, "close"):
+                        try:
+                            await conn.close()
+                        except Exception:
+                            pass
+                current = asyncio.current_task()
+                for task in asyncio.all_tasks(loop):
+                    if task is not current and not task.done():
+                        task.cancel()
+
+            try:
+                asyncio.run_coroutine_threadsafe(_graceful_shutdown(), loop)
+            except Exception:
+                pass
 
     def run_forever(self) -> None:
         """Start the Feishu WebSocket long connection and block until interrupted."""
@@ -412,11 +446,24 @@ class FeishuConnector(BaseConnector):
         )
         try:
             ws_client.start()
+        except asyncio.CancelledError:
+            if not self._stopped:
+                raise
+        except RuntimeError as exc:
+            if not self._stopped:
+                raise
+            if "Event loop stopped" not in str(exc):
+                raise
         finally:
             self._ws_client = None
             self._ws_loop = None
             try:
                 if not new_loop.is_closed():
+                    pending = asyncio.all_tasks(new_loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        new_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                     new_loop.close()
             except Exception:
                 pass

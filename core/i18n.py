@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from core.fs import atomic_write_json, file_lock
 from core.workspace import get_workspace_dir
 
 DEFAULT_LANG = "zh"
@@ -40,19 +41,17 @@ def _load_saved_lang() -> str:
 def _save_lang(lang: str) -> None:
     try:
         path = _settings_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data: dict[str, Any] = {}
-        if path.is_file():
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = loaded
-            except Exception:
-                pass
-        data["lang"] = lang
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        with file_lock(path.with_suffix(".lock")):
+            data: dict[str, Any] = {}
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    pass
+            data["lang"] = lang
+            atomic_write_json(path, data)
     except Exception:
         pass
 

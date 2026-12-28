@@ -130,8 +130,11 @@ def profile_set_name(name: str) -> dict[str, Any]:
     if not found_name:
         updated_pairs.insert(0, ("name", new_name))
 
-    backup = _backup_if_exists(lai_path)
-    lai_path.write_text(_render_lai_md(updated_pairs, body), encoding="utf-8")
+    from core.fs import atomic_write_text, file_lock
+
+    with file_lock(lai_path.with_suffix(".lock")):
+        backup = _backup_if_exists(lai_path)
+        atomic_write_text(lai_path, _render_lai_md(updated_pairs, body))
     return {
         "status": "updated",
         "file": lai_path.name,
@@ -168,8 +171,11 @@ def profile_update_persona(content: str, mode: str = "append") -> dict[str, Any]
     else:
         new_body = clean_text
 
-    backup = _backup_if_exists(lai_path)
-    lai_path.write_text(_render_lai_md(pairs, new_body), encoding="utf-8")
+    from core.fs import atomic_write_text, file_lock
+
+    with file_lock(lai_path.with_suffix(".lock")):
+        backup = _backup_if_exists(lai_path)
+        atomic_write_text(lai_path, _render_lai_md(pairs, new_body))
     return {
         "status": "updated",
         "mode": mode_norm,
@@ -200,8 +206,11 @@ def profile_update_rules(content: str, mode: str = "append") -> dict[str, Any]:
     else:
         new_text = text.rstrip() + "\n"
 
-    backup = _backup_if_exists(agents_path)
-    agents_path.write_text(new_text, encoding="utf-8")
+    from core.fs import atomic_write_text, file_lock
+
+    with file_lock(agents_path.with_suffix(".lock")):
+        backup = _backup_if_exists(agents_path)
+        atomic_write_text(agents_path, new_text)
     return {
         "status": "updated",
         "mode": mode_norm,

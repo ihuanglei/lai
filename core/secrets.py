@@ -14,6 +14,7 @@ from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any, TypeVar
 
+from core.fs import atomic_write_json, file_lock
 from core.workspace import PROJECT_ROOT
 
 SECRETS_FILE = PROJECT_ROOT / ".secrets.json"
@@ -35,61 +36,37 @@ def get_secrets_path(override: Path | None = None) -> Path:
 @contextlib.contextmanager
 def _secrets_lock(path: Path) -> Generator[None, None, None]:
     """Serialize secret file mutations across threads and local processes."""
-    with _THREAD_LOCK:
-        if os.name == "nt":
-            yield
-            return
-        import fcntl
-
-        lock_path = path.with_suffix(".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock_path, "a+", encoding="utf-8") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    with file_lock(path.with_suffix(".lock"), thread_lock=_THREAD_LOCK):
+        yield
 
 
-def _read_unlocked(path: Path) -> dict[str, Any]:
+def _read_unlocked(path: Path, *, strict: bool = False) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            if strict:
+                raise RuntimeError(f"Invalid secrets file format (expected JSON object): {path}")
+            return {}
+        return data
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(f"Failed to read secrets file {path}: {exc}") from exc
         return {}
 
 
 def _write_unlocked(path: Path, data: dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    if os.name == "nt":
-        tmp.write_text(serialized, encoding="utf-8")
-    else:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(serialized)
-        finally:
-            try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
-    os.replace(tmp, path)
-    if os.name != "nt":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    return path
+    return atomic_write_json(path, data, mode=0o600)
 
 
 def read_secrets(*, path: Path | None = None) -> dict[str, Any]:
     """Read and parse `.secrets.json` safely."""
     target = get_secrets_path(path)
-    return _read_unlocked(target)
+    return _read_unlocked(target, strict=False)
 
 
 def update_secrets(
@@ -100,7 +77,7 @@ def update_secrets(
     """Atomically read, mutate, and persist `.secrets.json` under an exclusive lock."""
     target = get_secrets_path(path)
     with _secrets_lock(target):
-        data = _read_unlocked(target)
+        data = _read_unlocked(target, strict=True)
         result = mutator(data)
         _write_unlocked(target, data)
     return result, target

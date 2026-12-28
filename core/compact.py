@@ -226,8 +226,12 @@ def _collect_summary_from_pipe(
     session: ChatSession,
     ui: UIAdapter,
     prompt_messages: list[dict[str, Any]],
+    *,
+    cancel_event: Any | None = None,
 ) -> str:
     """Send a silent think=False summarization request over the persistent pipe."""
+    if cancel_event is not None and cancel_event.is_set():
+        return ""
     pipe = session.get_pipe()
     payload: dict[str, Any] = {
         "cmd": "chat",
@@ -240,12 +244,19 @@ def _collect_summary_from_pipe(
     def _run() -> str:
         pipe.connect()
         chunks: list[str] = []
+        saw_done = False
         for ev in pipe.stream_chat(payload):
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
             etype = ev.get("type")
             if etype == "content":
                 chunks.append(str(ev.get("text", "")))
+            elif etype == "done":
+                saw_done = True
             elif etype == "error":
                 raise RuntimeError(str(ev.get("message", t("stream.remote_error"))))
+        if not saw_done or (cancel_event is not None and cancel_event.is_set()):
+            return ""
         raw = "".join(chunks)
         return _THINK_BLOCK_RE.sub("", raw).strip()
 
@@ -259,12 +270,20 @@ def compact_session(
     focus: str = "",
     keep_recent_turns: int = DEFAULT_KEEP_RECENT_TURNS,
     manual: bool = False,
+    cancel_event: Any | None = None,
 ) -> CompactResult:
     """Compact older messages in `session` via the remote LLM, preserving recent turns.
 
-    On any remote error or empty response, `session.messages` is left untouched.
+    On any remote error, cancellation, or incomplete response, `session.messages` is left untouched.
     """
     before_chars = session.total_chars()
+    if cancel_event is not None and cancel_event.is_set():
+        return CompactResult(
+            compacted=False,
+            before_chars=before_chars,
+            after_chars=before_chars,
+            reason="cancelled",
+        )
     system_msg, old_msgs, recent_msgs = split_messages_for_compaction(
         session.messages,
         keep_recent_turns=keep_recent_turns,
@@ -286,7 +305,12 @@ def compact_session(
     )
     started = time.monotonic()
     try:
-        summary = _collect_summary_from_pipe(session, ui, prompt_messages)
+        summary = _collect_summary_from_pipe(
+            session,
+            ui,
+            prompt_messages,
+            cancel_event=cancel_event,
+        )
     except Exception as exc:
         err_msg = str(exc) or exc.__class__.__name__
         append_error_log("compact", err_msg, traceback.format_exc())
@@ -301,6 +325,15 @@ def compact_session(
         )
 
     elapsed_sec = time.monotonic() - started
+    if cancel_event is not None and cancel_event.is_set():
+        return CompactResult(
+            compacted=False,
+            before_chars=before_chars,
+            after_chars=before_chars,
+            kept_messages=len(recent_msgs),
+            elapsed_sec=elapsed_sec,
+            reason="cancelled",
+        )
     if not summary:
         return CompactResult(
             compacted=False,

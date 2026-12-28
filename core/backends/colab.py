@@ -132,25 +132,41 @@ def run_colab_launcher(
             env=env,
         )
         assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = _clean_script_line(raw_line)
-            if not line:
-                continue
-            if _OLLAMA_PROGRESS_RE.match(line):
-                last_progress = line
-                continue
-            tail.append(line)
-            if line.startswith("[lai] 1/4"):
-                emit(t("cmd.start.step1", session=session_name, gpu=gpu))
-            elif line.startswith("[lai] 2/4"):
-                emit(t("cmd.start.step2", remote_dir=remote_dir))
-            elif line.startswith("[lai] 3/4"):
-                emit(t("cmd.start.step3"))
-            elif line.startswith("[lai] 4/4"):
-                emit(t("cmd.start.step4"))
-            elif line.startswith("[lai] ") or line.startswith("[init_model] "):
-                emit(line)
-        return proc.wait()
+        try:
+            for raw_line in proc.stdout:
+                line = _clean_script_line(raw_line)
+                if not line:
+                    continue
+                if _OLLAMA_PROGRESS_RE.match(line):
+                    last_progress = line
+                    continue
+                tail.append(line)
+                if line.startswith("[lai] 1/4"):
+                    emit(t("cmd.start.step1", session=session_name, gpu=gpu))
+                elif line.startswith("[lai] 2/4"):
+                    emit(t("cmd.start.step2", remote_dir=remote_dir))
+                elif line.startswith("[lai] 3/4"):
+                    emit(t("cmd.start.step3"))
+                elif line.startswith("[lai] 4/4"):
+                    emit(t("cmd.start.step4"))
+                elif line.startswith("[lai] ") or line.startswith("[init_model] "):
+                    emit(line)
+            return proc.wait()
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    except Exception:
+                        pass
 
     is_sync = action == "sync"
     running_msg = t("cmd.sync.running", gpu=gpu_label) if is_sync else t("cmd.start.running", gpu=gpu_label)

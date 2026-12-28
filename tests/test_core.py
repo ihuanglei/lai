@@ -1129,6 +1129,7 @@ class CoreTest(unittest.TestCase):
             handled, _ = commands.dispatch(session, ui, "/model remove deepseek")
             self.assertTrue(handled)
             self.assertEqual(session.active_model_profile, DEFAULT_MODEL_NAME)
+            self.assertIsNone(session.remote_pipe)
             self.assertFalse(remove_api_key("deepseek"))
         finally:
             if old_sec is None:
@@ -1139,6 +1140,167 @@ class CoreTest(unittest.TestCase):
                 os.environ.pop("LAI_MODEL_PROFILE", None)
             else:
                 os.environ["LAI_MODEL_PROFILE"] = old_prof
+
+    def test_engine_cancel_mid_tool_batch_keeps_valid_tool_call_pairing(self) -> None:
+        from core.backends.openai_compat import _convert_messages_to_openai
+        from core.engine import AgentEngine
+        from core.protocols import HeadlessUIAdapter
+        from core.session import ChatSession
+        from core.skills import ToolSpec
+
+        class _TwoToolPipe:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def connect(self, progress_runner=None, timeout=None) -> None:
+                pass
+
+            def stream_chat(self, payload: dict, progress_runner=None):
+                yield {
+                    "type": "tool_calls",
+                    "calls": [
+                        {"id": "call_1", "function": {"name": "tool_a", "arguments": {}}},
+                        {"id": "call_2", "function": {"name": "tool_b", "arguments": "[]"}},
+                    ],
+                }
+                yield {"type": "done"}
+
+            def close(self) -> None:
+                self.closed = True
+
+        session = ChatSession(session="test", remote_dir="/content/lai", persist=False)
+        session.remote_pipe = _TwoToolPipe()
+        ui = HeadlessUIAdapter(auto_approve=True)
+        engine = AgentEngine(session, ui)
+
+        def _cancelling_tool() -> dict:
+            engine.cancel()
+            return {"ok": True}
+
+        session.registry._active_tools["tool_a"] = ToolSpec(
+            name="tool_a",
+            description="a",
+            parameters={"type": "object", "properties": {}},
+            handler=_cancelling_tool,
+            skill_name="test",
+            requires_confirm=False,
+        )
+        session.registry._active_tools["tool_b"] = ToolSpec(
+            name="tool_b",
+            description="b",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda: {"ok": True},
+            skill_name="test",
+            requires_confirm=False,
+        )
+        # Force sequential execution so tool_a triggers cancel before tool_b runs
+        engine.max_parallel_tools = 1
+        engine.run_turn("run both")
+
+        asst_msgs = [m for m in session.messages if m.get("role") == "assistant" and m.get("tool_calls")]
+        tool_msgs = [m for m in session.messages if m.get("role") == "tool"]
+        self.assertEqual(len(asst_msgs), 1)
+        self.assertEqual(len(tool_msgs), 2)
+        converted = _convert_messages_to_openai(session.messages)
+        tool_ids = [m["tool_call_id"] for m in converted if m["role"] == "tool"]
+        self.assertEqual(tool_ids, ["call_1", "call_2"])
+
+    def test_secrets_and_scheduler_refuse_corrupt_overwrite_and_midnight_due(self) -> None:
+        import datetime as dt
+
+        from core.scheduler import add_schedule, get_schedules_file, is_task_due
+        from core.secrets import update_secrets
+
+        corrupt_sec = self.tmp_path / "corrupt.secrets.json"
+        corrupt_sec.write_text("{not valid json", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            update_secrets(lambda d: d.__setitem__("k", "v"), path=corrupt_sec)
+        self.assertEqual(corrupt_sec.read_text(encoding="utf-8"), "{not valid json")
+
+        sched_file = get_schedules_file()
+        sched_file.write_text("[broken", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            add_schedule(kind="daily", when="09:00", message="hi")
+        self.assertEqual(sched_file.read_text(encoding="utf-8"), "[broken")
+        sched_file.unlink()
+
+        # Midnight grace window: 23:55 daily task checked at 00:02 next day must still fire
+        task = {"kind": "daily", "when": "23:55", "enabled": True, "last_run": ""}
+        self.assertTrue(is_task_due(task, dt.datetime(2026, 12, 29, 0, 2)))
+        # Weekdays task at 23:55 Friday checked at 00:02 Saturday still fires for Friday's slot
+        wd_task = {"kind": "weekdays", "when": "23:55", "enabled": True, "last_run": ""}
+        self.assertTrue(is_task_due(wd_task, dt.datetime(2026, 12, 26, 0, 2)))  # Sat 00:02 -> Fri 23:55
+        self.assertFalse(is_task_due(wd_task, dt.datetime(2026, 12, 27, 0, 2)))  # Sun 00:02 -> Sat 23:55
+
+    def test_openai_compat_premature_eof_null_index_and_jpeg_mime(self) -> None:
+        from unittest.mock import patch
+
+        from core.backends.base import ModelOption, ModelSpec
+        from core.backends.openai_compat import OpenAICompatBackend, _convert_messages_to_openai
+
+        converted = _convert_messages_to_openai(
+            [{"role": "user", "content": "look", "images": ["/9j/4AAQSkZJRg=="]}]
+        )
+        self.assertTrue(converted[0]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+        spec = ModelSpec(
+            name="deepseek",
+            provider="openai",
+            title="DeepSeek",
+            base_url="https://api.example.com/v1",
+            models=(ModelOption(id="deepseek-flash", ctx_size=131072),),
+            requires_api_key=True,
+        )
+        backend = OpenAICompatBackend(spec, api_key="sk-test")
+
+        class _TruncatedResp:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = lines
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def close(self) -> None:
+                pass
+
+        # Premature EOF without [DONE] or finish_reason yields error instead of truncated tool_calls
+        trunc_lines = [
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":null,"id":"c1","function":{"name":"foo","arguments":"{\\"a\\":"}}]}}]}\n',
+        ]
+        with patch("urllib.request.urlopen", return_value=_TruncatedResp(trunc_lines)):
+            evs = list(backend.stream_chat({"messages": [{"role": "user", "content": "hi"}]}))
+        self.assertTrue(any(e.get("type") == "error" for e in evs))
+        self.assertFalse(any(e.get("type") == "tool_calls" for e in evs))
+
+    def test_compact_session_cancelled_preserves_messages(self) -> None:
+        import threading
+
+        from core.compact import compact_session
+        from core.protocols import HeadlessUIAdapter
+        from core.session import ChatSession
+
+        cancel_ev = threading.Event()
+
+        class _CancellingPipe:
+            def connect(self, progress_runner=None, timeout=None) -> None:
+                pass
+
+            def stream_chat(self, payload: dict, progress_runner=None):
+                yield {"type": "content", "text": "Partial summary..."}
+                cancel_ev.set()
+                yield {"type": "content", "text": "more"}
+
+        session = ChatSession(session="test", remote_dir="/content/lai", persist=False)
+        session.remote_pipe = _CancellingPipe()
+        for i in range(6):
+            session.messages.append({"role": "user", "content": f"q{i}"})
+            session.messages.append({"role": "assistant", "content": f"a{i}"})
+        before = list(session.messages)
+
+        res = compact_session(session, HeadlessUIAdapter(), manual=True, cancel_event=cancel_ev)
+        self.assertFalse(res.compacted)
+        self.assertEqual(res.reason, "cancelled")
+        self.assertEqual(session.messages, before)
 
 
 if __name__ == "__main__":

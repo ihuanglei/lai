@@ -426,7 +426,7 @@ def web_fetch(url: str, max_chars: int = 8000) -> dict[str, Any]:
     safe_url = validate_public_url(url)
     char_limit = max(500, min(int(max_chars or 8000), 20000))
 
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeRedirectHandler())
     req = urllib.request.Request(
         safe_url,
         headers={
@@ -445,7 +445,10 @@ def web_fetch(url: str, max_chars: int = 8000) -> dict[str, Any]:
         raw = resp.read(MAX_FETCH_BYTES + 1)
         charset = resp.headers.get_content_charset() or "utf-8"
 
-    decoded = raw[:MAX_FETCH_BYTES].decode(charset, errors="replace")
+    try:
+        decoded = raw[:MAX_FETCH_BYTES].decode(charset, errors="replace")
+    except LookupError:
+        decoded = raw[:MAX_FETCH_BYTES].decode("utf-8", errors="replace")
     is_html = ("html" in ctype) or ("<html" in decoded[:500].lower())
     title, text = extract_readable_text(decoded, is_html=is_html)
 

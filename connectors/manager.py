@@ -8,20 +8,65 @@ import json
 import os
 import pkgutil
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
 import config  # noqa: F401 - triggers `.env` loading
 from connectors.base import BaseConnector, ConnectorSpec
-from core.pipe_daemon import daemon_rpc, register_connector_plugin
+from core.pipe_daemon import daemon_rpc, register_connector_plugin, remove_desired_service
 from core.secrets import SECRETS_FILE as CORE_SECRETS_FILE, get_secrets_path, read_secrets, update_secrets
-from core.workspace import get_workspace_dir
+from core.workspace import get_allowed_roots, get_workspace_dir
 
 SECRETS_FILE = CORE_SECRETS_FILE
 
 _PROVIDER_MODULES: dict[str, Any] = {}
 _CONNECTORS: dict[str, ConnectorSpec] = {}
 _DISCOVERED = False
+_DISCOVER_LOCK = threading.Lock()
+
+_FORBIDDEN_SEND_NAMES = frozenset(
+    {
+        ".env",
+        ".secrets.json",
+        ".secrets.lock",
+        ".netrc",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "known_hosts",
+        "authorized_keys",
+    }
+)
+_FORBIDDEN_SEND_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"})
+
+
+def _validate_sendable_file(raw_path: str | Path) -> Path:
+    """Enforce workspace root confinement and sensitive-file denylist before uploading a local file."""
+    candidate = Path(raw_path).expanduser()
+    resolved = candidate.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"找不到本地文件: {resolved}")
+
+    parts_lower = {p.lower() for p in resolved.parts}
+    name_lower = resolved.name.lower()
+    if (
+        name_lower in _FORBIDDEN_SEND_NAMES
+        or name_lower.startswith(".env.")
+        or resolved.suffix.lower() in _FORBIDDEN_SEND_SUFFIXES
+        or ".ssh" in parts_lower
+        or ".gnupg" in parts_lower
+    ):
+        raise PermissionError(f"出于安全策略，禁止外发敏感文件: {resolved.name}")
+
+    allowed = [r.resolve() for r in get_allowed_roots()]
+    if not any(resolved == root or root in resolved.parents for root in allowed):
+        roots_desc = ", ".join(str(r) for r in allowed)
+        raise PermissionError(
+            f"出于安全策略，仅允许外发允许工作区目录内的文件（允许目录: {roots_desc}）。"
+        )
+    return resolved
 
 
 def _discover_providers() -> None:
@@ -29,17 +74,23 @@ def _discover_providers() -> None:
     global _DISCOVERED
     if _DISCOVERED:
         return
-    _DISCOVERED = True
-    import connectors.providers as providers_pkg
+    with _DISCOVER_LOCK:
+        if _DISCOVERED:
+            return
+        import connectors.providers as providers_pkg
 
-    for mod_info in pkgutil.iter_modules(providers_pkg.__path__):
-        if mod_info.name.startswith("_"):
-            continue
-        mod = importlib.import_module(f"connectors.providers.{mod_info.name}")
-        spec = getattr(mod, "SPEC", None)
-        if isinstance(spec, ConnectorSpec):
-            _CONNECTORS[spec.name] = spec
-            _PROVIDER_MODULES[spec.name] = mod
+        for mod_info in pkgutil.iter_modules(providers_pkg.__path__):
+            if mod_info.name.startswith("_"):
+                continue
+            try:
+                mod = importlib.import_module(f"connectors.providers.{mod_info.name}")
+                spec = getattr(mod, "SPEC", None)
+                if isinstance(spec, ConnectorSpec):
+                    _CONNECTORS[spec.name] = spec
+                    _PROVIDER_MODULES[spec.name] = mod
+            except Exception:
+                continue
+        _DISCOVERED = True
 
 
 def list_connectors() -> list[ConnectorSpec]:
@@ -186,25 +237,40 @@ def get_connector_status(platform: str, *, session_name: str | None = None) -> d
 def tail_connector_logs(platform: str, lines: int = 30, *, session_name: str | None = None) -> str:
     spec = get_connector_spec(platform)
     sess = session_name or _default_session()
-    collected: list[str] = []
+    limit = max(1, lines)
+    svc_lines: list[str] = []
+    file_lines: list[str] = []
 
     resp = daemon_rpc(
         sess,
-        {"cmd": "svc_logs", "name": f"connector:{platform}", "lines": lines},
+        {"cmd": "svc_logs", "name": f"connector:{platform}", "lines": limit},
         auto_start=False,
         timeout=1.5,
     )
     if resp and resp.get("type") == "svc_logs" and resp.get("text"):
-        collected.extend(str(resp["text"]).splitlines())
+        svc_lines.extend(str(resp["text"]).splitlines())
 
     daemon_log = get_workspace_dir() / "logs" / f"pipe_{sess}.log"
     if daemon_log.is_file():
         tag_prefixes = spec.log_tags if (spec and spec.log_tags) else (f"[{platform}]",)
-        for ln in daemon_log.read_text(encoding="utf-8", errors="replace").splitlines():
-            if any(p in ln for p in tag_prefixes):
-                collected.append(ln)
+        max_bytes = 256 * 1024
+        try:
+            with open(daemon_log, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size > max_bytes:
+                    fh.seek(size - max_bytes)
+                raw_tail = fh.read().decode("utf-8", errors="replace")
+            for ln in raw_tail.splitlines():
+                if any(p in ln for p in tag_prefixes):
+                    file_lines.append(ln)
+        except OSError:
+            pass
 
-    return "\n".join(collected[-max(1, lines) :])
+    combined = file_lines[-limit:]
+    if svc_lines:
+        combined = svc_lines[-limit:] + (["---"] if combined else []) + combined
+    return "\n".join(combined[-max(limit, len(svc_lines)) :])
 
 
 def start_connector_daemon(
@@ -267,14 +333,17 @@ def stop_connector_daemon(platform: str, *, session_name: str | None = None) -> 
         return {"status": "unknown", "error": f"Unknown connector: {platform}"}
 
     sess = session_name or _default_session()
+    svc_key = f"connector:{spec.name}"
     resp = daemon_rpc(
         sess,
-        {"cmd": "svc_stop", "name": f"connector:{spec.name}"},
+        {"cmd": "svc_stop", "name": svc_key},
         auto_start=False,
         timeout=5.0,
     )
     if resp and resp.get("status") == "stopped":
         return {"status": "stopped", "pid": resp.get("pid")}
+    # Even when lai-daemon is not running, remove any persisted auto-start entry.
+    remove_desired_service(sess, svc_key)
     return {"status": "not_running"}
 
 
@@ -325,9 +394,7 @@ def send_message(platform: str, text: str, target: str = "") -> dict[str, Any]:
 
 def send_file(platform: str, file_path: str | Path, target: str = "", caption: str = "") -> dict[str, Any]:
     """Send a local file through any registered connector implementing `BaseConnector`."""
-    path = Path(file_path).expanduser().resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"找不到本地文件: {path}")
+    path = _validate_sendable_file(file_path)
     conn = create_connector(platform)
     resolved_target = (target or "").strip() or conn.default_target()
     if not resolved_target:

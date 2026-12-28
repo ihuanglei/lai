@@ -194,17 +194,24 @@ class LaiTuiApp(App[None]):
                 pipe.connect(timeout=15.0)
                 if self._unmounted:
                     return
-                self._conn_state = "connected"
-                self.call_from_thread(self.refresh_status_bar)
+
+                def _notify_connected() -> None:
+                    self._conn_state = "connected"
+                    self.refresh_status_bar()
+
+                try:
+                    self.call_from_thread(_notify_connected)
+                except Exception:
+                    pass
             except Exception as exc:
                 if self._unmounted or pipe.is_closed:
                     return
-                self._conn_state = "offline"
                 first_line = next((ln.strip() for ln in str(exc).splitlines() if ln.strip()), str(exc))
                 if len(first_line) > 120:
                     first_line = first_line[:117] + "..."
 
                 def _notify_offline() -> None:
+                    self._conn_state = "offline"
                     self.refresh_status_bar()
                     self.append_status_line(pipe.offline_hint(first_line), "event-warn")
 
@@ -238,6 +245,8 @@ class LaiTuiApp(App[None]):
 
     def on_unmount(self) -> None:
         self._unmounted = True
+        self.engine.cancel()
+        self.ui_adapter.cancel_pending_modals()
         self.session.close()
 
     def _welcome_hero_info(self) -> str:
@@ -534,6 +543,23 @@ class LaiTuiApp(App[None]):
             body.update(format_tool_payload(name, active["arguments"], denied=True))
         self._scroll_if_near_bottom()
 
+    def cancel_active_tools(self) -> None:
+        """Finalize any tool cards left spinning when a turn is cancelled or aborts."""
+        if not self._active_tools:
+            self._stop_spinner_if_idle()
+            return
+        remaining = list(self._active_tools)
+        self._active_tools.clear()
+        for active in remaining:
+            box: Collapsible = active["box"]
+            body: Static = active["body"]
+            label = active["label"]
+            box.add_class("-denied")
+            box.title = t("tui.tool.denied_title", name=label)
+            body.update(format_tool_payload(active["name"], active["arguments"], denied=True))
+        self._stop_spinner_if_idle()
+        self._scroll_if_near_bottom()
+
     def show_transient_drawer(
         self, title: str, body: str, markdown: bool = False, markup: bool = False
     ) -> None:
@@ -731,6 +757,8 @@ class LaiTuiApp(App[None]):
         self._scroll_if_near_bottom()
 
     def action_toggle_latest_thinking(self) -> None:
+        if len(self.screen_stack) > 1:
+            return
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         boxes = list(scroll.query(".thinking-box"))
         if boxes:
@@ -761,6 +789,14 @@ class LaiTuiApp(App[None]):
             self.engine.cancel()
 
     def action_handle_ctrl_c(self) -> None:
+        if len(self.screen_stack) > 1:
+            try:
+                self.screen.dismiss(None)
+            except Exception:
+                pass
+            if self._busy:
+                self.engine.cancel()
+            return
         if self._busy:
             self.engine.cancel()
             return
@@ -782,6 +818,9 @@ class LaiTuiApp(App[None]):
 
         def _on_confirm(confirmed: bool | None) -> None:
             if confirmed:
+                self._unmounted = True
+                self.engine.cancel()
+                self.ui_adapter.cancel_pending_modals()
                 self.session.close()
                 self.exit()
             else:
@@ -986,6 +1025,10 @@ class LaiTuiApp(App[None]):
             except Exception:
                 pass
         finally:
+            try:
+                self.call_from_thread(self.cancel_active_tools)
+            except Exception:
+                pass
             self._busy = False
 
 

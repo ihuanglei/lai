@@ -76,7 +76,11 @@ def _http_get_json(url: str, timeout: int = DEFAULT_TIMEOUT) -> dict[str, Any]:
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         charset = resp.headers.get_content_charset() or "utf-8"
-        raw = resp.read(512_000).decode(charset, errors="replace")
+        raw_bytes = resp.read(512_000)
+        try:
+            raw = raw_bytes.decode(charset, errors="replace")
+        except LookupError:
+            raw = raw_bytes.decode("utf-8", errors="replace")
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("Unexpected JSON response format")
@@ -180,7 +184,7 @@ def _fetch_open_meteo(city: str, days: int) -> dict[str, Any]:
 
 
 def _fetch_wttr(city: str, days: int) -> dict[str, Any]:
-    encoded = urllib.parse.quote(city.strip())
+    encoded = urllib.parse.quote(city.strip(), safe="")
     data = _http_get_json(f"https://wttr.in/{encoded}?format=j1&lang=zh")
 
     cur_list = data.get("current_condition") or [{}]
