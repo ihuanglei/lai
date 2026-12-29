@@ -6,7 +6,9 @@ from collections.abc import Callable, Iterator
 import collections
 import os
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -24,10 +26,139 @@ from core.workspace import PROJECT_ROOT
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
 _OLLAMA_PROGRESS_RE = re.compile(r"^pulling\s+(?:manifest|[0-9a-f]+:\s*\d+%)\b", re.IGNORECASE)
+_INIT_EVENT_RE = re.compile(r"^\[init_model:([a-z0-9_]+)([^\]]*)\]\s*(.*)$")
+_META_KV_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)=([^\s]+)")
+
+_KNOWN_INIT_EVENTS = frozenset(
+    {
+        "ollama_found",
+        "install_zstd",
+        "install_ollama",
+        "ollama_installed",
+        "server_running",
+        "server_starting",
+        "server_ready",
+        "pulling_model",
+        "pull_retry",
+        "pull_done",
+        "warming_up",
+        "ready",
+    }
+)
 
 
 def _clean_script_line(raw: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", raw).strip()
+
+
+def _translate_init_event(line: str) -> str | None:
+    """Translate structured `[init_model:<event> k=v] ...` lines via `locales/{en,zh}.json`."""
+    m = _INIT_EVENT_RE.match(line)
+    if not m:
+        return None
+    key = m.group(1)
+    if key not in _KNOWN_INIT_EVENTS:
+        return m.group(3) or line
+    meta = dict(_META_KV_RE.findall(m.group(2) or ""))
+    try:
+        return t(f"colab.init.{key}", **meta)
+    except Exception:
+        return m.group(3) or line
+
+
+def resolve_colab_preset(gpu: str) -> tuple[str, str, str]:
+    """Resolve `(gpu_upper, model, ctx_size)` from GPU name and env overrides."""
+    gpu_upper = (gpu or "L4").strip().upper() or "L4"
+    model = os.getenv("OLLAMA_MODEL", "").strip()
+    ctx = os.getenv("LAI_CTX_SIZE", "").strip()
+    if not model:
+        if gpu_upper == "L4":
+            model = "hf.co/unsloth/Qwen3.5-35B-A3B-GGUF:UD-IQ4_XS"
+            ctx = ctx or "16384"
+        else:
+            model = "qwen3:8b"
+            ctx = ctx or "8192"
+    else:
+        ctx = ctx or "8192"
+    return gpu_upper, model, ctx
+
+
+def detect_remote_gpu(session_name: str) -> str:
+    """Detect the remote Colab GPU variant (L4/T4/A100) via nvidia-smi."""
+    try:
+        res = subprocess.run(
+            [
+                "colab",
+                "ssh",
+                "-s",
+                session_name,
+                "--",
+                "nvidia-smi --query-gpu=name --format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        return ""
+    raw = (res.stdout or "").upper()
+    for variant in ("T4", "A100", "L4"):
+        if variant in raw:
+            return variant
+    return ""
+
+
+def _run_streamed_cmd(
+    cmd: list[str],
+    *,
+    emit: Callable[[str], None],
+    tail: collections.deque[str],
+    translate_init: bool = False,
+) -> tuple[int, str]:
+    """Run a subprocess, streaming cleaned lines and capturing tail + last pull progress."""
+    last_progress = ""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    try:
+        for raw_line in proc.stdout:
+            line = _clean_script_line(raw_line)
+            if not line:
+                continue
+            if _OLLAMA_PROGRESS_RE.match(line):
+                last_progress = line
+                continue
+            tail.append(line)
+            if translate_init:
+                translated = _translate_init_event(line)
+                if translated is not None:
+                    emit(translated)
+                    continue
+                if line.startswith("[init_model] "):
+                    emit(line)
+        return proc.wait(), last_progress
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
 
 
 def _colab_session_listed(session_name: str) -> bool | None:
@@ -85,13 +216,18 @@ def run_colab_launcher(
     *,
     on_info: Callable[[str], None] | None = None,
     progress_runner: Callable[[str, Callable[[], Any]], Any] = passthrough_progress,
+    start_daemon: bool = False,
 ) -> tuple[bool, str, str]:
-    """Run `lai.sh`/`lai.ps1 colab <start|sync>` and stream step progress.
+    """Run Colab `start` or `sync` directly via `colab` CLI with unified i18n progress.
 
     Returns `(ok, gpu_label, error_message)`.
     """
+    if not shutil.which("colab"):
+        return False, (gpu_arg.strip().upper() or "L4"), t("colab.cli.missing_colab")
+
+    is_sync = action == "sync"
     raw_gpu = gpu_arg.strip().upper()
-    if action == "sync" and not raw_gpu:
+    if is_sync and not raw_gpu:
         gpu = ""
         gpu_label = "auto"
     else:
@@ -100,82 +236,131 @@ def run_colab_launcher(
     if gpu and not re.fullmatch(r"[A-Z0-9_-]{1,16}", gpu):
         return False, gpu_label, t("cmd.start.invalid_gpu", gpu=gpu_arg.strip())
 
-    if os.name == "nt":
-        launcher = PROJECT_ROOT / "lai.ps1"
-        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher), "colab", action]
-    else:
-        launcher = PROJECT_ROOT / "lai.sh"
-        cmd = ["bash", str(launcher), "colab", action]
-    if gpu:
-        cmd.append(gpu)
-
-    if not launcher.is_file():
-        return False, gpu_label, t("cmd.start.missing_script", path=str(launcher))
-
     tail: collections.deque[str] = collections.deque(maxlen=25)
     last_progress = ""
     emit = on_info or (lambda _msg: None)
+    resolved_gpu_box = [gpu_label]
 
-    def _run_script() -> int:
+    def _upload_scripts() -> int:
         nonlocal last_progress
-        env = dict(os.environ)
-        env["LAI_SESSION"] = session_name
-        env["LAI_SKIP_PIPE_DAEMON"] = "1"
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=env,
-        )
-        assert proc.stdout is not None
-        try:
-            for raw_line in proc.stdout:
-                line = _clean_script_line(raw_line)
-                if not line:
-                    continue
-                if _OLLAMA_PROGRESS_RE.match(line):
-                    last_progress = line
-                    continue
-                tail.append(line)
-                if line.startswith("[lai] 1/4"):
-                    emit(t("cmd.start.step1", session=session_name, gpu=gpu))
-                elif line.startswith("[lai] 2/4"):
-                    emit(t("cmd.start.step2", remote_dir=remote_dir))
-                elif line.startswith("[lai] 3/4"):
-                    emit(t("cmd.start.step3"))
-                elif line.startswith("[lai] 4/4"):
-                    emit(t("cmd.start.step4"))
-                elif line.startswith("[lai] ") or line.startswith("[init_model] "):
-                    emit(line)
-            return proc.wait()
-        finally:
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=1)
-                    except Exception:
-                        pass
+        steps = [
+            ["colab", "ssh", "-s", session_name, "--", f"mkdir -p {remote_dir}"],
+            ["colab", "upload", "-s", session_name, str(PROJECT_ROOT / "config.py"), f"{remote_dir}/config.py"],
+            [
+                "colab",
+                "upload",
+                "-s",
+                session_name,
+                str(PROJECT_ROOT / "remote" / "init_model.py"),
+                f"{remote_dir}/init_model.py",
+            ],
+            [
+                "colab",
+                "upload",
+                "-s",
+                session_name,
+                str(PROJECT_ROOT / "remote" / "infer.py"),
+                f"{remote_dir}/infer.py",
+            ],
+        ]
+        for step_cmd in steps:
+            rc, lp = _run_streamed_cmd(step_cmd, emit=emit, tail=tail)
+            if lp:
+                last_progress = lp
+            if rc != 0:
+                return rc
+        return 0
 
-    is_sync = action == "sync"
+    def _run_remote_init(model: str, ctx_size: str) -> int:
+        nonlocal last_progress
+        remote_cmd = f"OLLAMA_MODEL='{model}' LAI_CTX_SIZE='{ctx_size}' python3 {remote_dir}/init_model.py"
+        rc, lp = _run_streamed_cmd(
+            ["colab", "ssh", "-s", session_name, "--", remote_cmd],
+            emit=emit,
+            tail=tail,
+            translate_init=True,
+        )
+        if lp:
+            last_progress = lp
+        return rc
+
+    def _execute() -> int:
+        nonlocal last_progress
+        if is_sync:
+            eff_gpu = gpu
+            if not eff_gpu:
+                detected = detect_remote_gpu(session_name)
+                if detected:
+                    eff_gpu = detected
+                    emit(t("colab.cli.detected_gpu", gpu=eff_gpu))
+                else:
+                    eff_gpu = "L4"
+                    emit(t("colab.cli.default_gpu", gpu=eff_gpu))
+            eff_gpu, model, ctx_size = resolve_colab_preset(eff_gpu)
+            resolved_gpu_box[0] = eff_gpu
+            emit(t("cmd.start.step2", remote_dir=remote_dir))
+            rc = _upload_scripts()
+            if rc != 0:
+                return rc
+            emit(t("cmd.start.step4"))
+            rc = _run_remote_init(model, ctx_size)
+            if rc != 0:
+                return rc
+        else:
+            eff_gpu, model, ctx_size = resolve_colab_preset(gpu)
+            resolved_gpu_box[0] = eff_gpu
+            emit(t("cmd.start.step1", session=session_name, gpu=eff_gpu))
+            rc, lp = _run_streamed_cmd(
+                ["colab", "new", "-s", session_name, "--gpu", eff_gpu],
+                emit=emit,
+                tail=tail,
+            )
+            if lp:
+                last_progress = lp
+            if rc != 0:
+                return rc
+
+            emit(t("cmd.start.step2", remote_dir=remote_dir))
+            rc = _upload_scripts()
+            if rc != 0:
+                return rc
+
+            emit(t("cmd.start.step3"))
+            rc, lp = _run_streamed_cmd(
+                [
+                    "colab",
+                    "ssh",
+                    "-s",
+                    session_name,
+                    "--",
+                    "nvidia-smi --query-gpu=name,memory.total --format=csv",
+                ],
+                emit=emit,
+                tail=tail,
+            )
+            if lp:
+                last_progress = lp
+            if rc != 0:
+                return rc
+
+            emit(t("cmd.start.step4"))
+            rc = _run_remote_init(model, ctx_size)
+            if rc != 0:
+                return rc
+
+        if start_daemon and os.getenv("LAI_SKIP_PIPE_DAEMON", "0") != "1":
+            from core.pipe_daemon import ensure_pipe_daemon
+
+            ensure_pipe_daemon(session_name, remote_dir, connect_remote=True)
+        return 0
+
     running_msg = t("cmd.sync.running", gpu=gpu_label) if is_sync else t("cmd.start.running", gpu=gpu_label)
 
     try:
-        rc = progress_runner(running_msg, _run_script)
+        rc = progress_runner(running_msg, _execute)
     except Exception as exc:
         err_text = t("cmd.sync.failed", err=str(exc)) if is_sync else t("cmd.start.failed", err=str(exc))
-        return False, gpu_label, err_text
+        return False, resolved_gpu_box[0], err_text
 
     if rc != 0:
         err_lines = list(tail)
@@ -183,9 +368,9 @@ def run_colab_launcher(
             err_lines.append(last_progress)
         err_msg = "\n".join(err_lines) or f"exit code {rc}"
         err_text = t("cmd.sync.failed", err=err_msg) if is_sync else t("cmd.start.failed", err=err_msg)
-        return False, gpu_label, err_text
+        return False, resolved_gpu_box[0], err_text
 
-    return True, gpu_label, ""
+    return True, resolved_gpu_box[0], ""
 
 
 def stop_colab_session(
@@ -326,3 +511,81 @@ class ColabBackend(InferenceBackend):
 
     def close(self) -> None:
         self._pipe.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Unified CLI entry point for `lai colab <start|sync|stop|status|usage|logs>`."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    session = os.getenv("LAI_SESSION", "lai").strip() or "lai"
+    remote_dir = os.getenv("LAI_REMOTE_DIR", "/content/lai").strip() or "/content/lai"
+
+    if not args or args[0].lower() in ("help", "-h", "--help"):
+        print(t("colab.cli.usage"))
+        return 0
+
+    action = args[0].lower()
+    rest = args[1:]
+
+    if not shutil.which("colab"):
+        print(t("colab.cli.missing_colab"), file=sys.stderr)
+        return 1
+
+    if action in ("start", "sync"):
+        gpu_arg = rest[0] if rest else ""
+        ok, gpu_label, err_msg = run_colab_launcher(
+            session,
+            remote_dir,
+            action,
+            gpu_arg,
+            on_info=lambda msg: print(f"[lai] {msg}", flush=True),
+            start_daemon=True,
+        )
+        if not ok:
+            print(err_msg, file=sys.stderr)
+            return 1
+        done_msg = (
+            t("cmd.sync.done", session=session, gpu=gpu_label)
+            if action == "sync"
+            else t("cmd.start.done", session=session, gpu=gpu_label)
+        )
+        print(done_msg)
+        return 0
+
+    if action == "stop":
+        from core.pipe_daemon import stop_pipe_daemon
+
+        stop_pipe_daemon(session)
+        ok, err_msg = stop_colab_session(session)
+        if not ok:
+            print(err_msg, file=sys.stderr)
+            return 1
+        print(t("cmd.stop.done", session=session))
+        return 0
+
+    if action == "status":
+        cmd = [
+            "colab",
+            "ssh",
+            "-s",
+            session,
+            "--",
+            "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv "
+            "&& echo '--- ollama ps ---' && OLLAMA_HOST=127.0.0.1:11434 ollama ps",
+        ]
+        return subprocess.run(cmd, check=False).returncode
+
+    if action == "usage":
+        return subprocess.run(["colab", "usage"], check=False).returncode
+
+    if action == "logs":
+        return subprocess.run(
+            ["colab", "ssh", "-s", session, "--", "tail -n 60 /tmp/ollama_server.log"],
+            check=False,
+        ).returncode
+
+    print(t("colab.cli.unknown_action", action=action), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

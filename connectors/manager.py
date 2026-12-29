@@ -13,10 +13,9 @@ from pathlib import Path
 from typing import Any
 
 import config  # noqa: F401 - triggers `.env` loading
-from connectors.base import BaseConnector, ConnectorSpec
-from core.pipe_daemon import daemon_rpc, register_connector_plugin, remove_desired_service
+from connectors.base import BaseConnector, ConnectorSpec, validate_sendable_file
+from core.pipe_daemon import daemon_log_file, daemon_rpc, register_connector_plugin, remove_desired_service
 from core.secrets import SECRETS_FILE as CORE_SECRETS_FILE, get_secrets_path, read_secrets, update_secrets
-from core.workspace import get_allowed_roots, get_workspace_dir
 
 SECRETS_FILE = CORE_SECRETS_FILE
 
@@ -25,48 +24,7 @@ _CONNECTORS: dict[str, ConnectorSpec] = {}
 _DISCOVERED = False
 _DISCOVER_LOCK = threading.Lock()
 
-_FORBIDDEN_SEND_NAMES = frozenset(
-    {
-        ".env",
-        ".secrets.json",
-        ".secrets.lock",
-        ".netrc",
-        "id_rsa",
-        "id_ed25519",
-        "id_ecdsa",
-        "id_dsa",
-        "known_hosts",
-        "authorized_keys",
-    }
-)
-_FORBIDDEN_SEND_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"})
-
-
-def _validate_sendable_file(raw_path: str | Path) -> Path:
-    """Enforce workspace root confinement and sensitive-file denylist before uploading a local file."""
-    candidate = Path(raw_path).expanduser()
-    resolved = candidate.resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"找不到本地文件: {resolved}")
-
-    parts_lower = {p.lower() for p in resolved.parts}
-    name_lower = resolved.name.lower()
-    if (
-        name_lower in _FORBIDDEN_SEND_NAMES
-        or name_lower.startswith(".env.")
-        or resolved.suffix.lower() in _FORBIDDEN_SEND_SUFFIXES
-        or ".ssh" in parts_lower
-        or ".gnupg" in parts_lower
-    ):
-        raise PermissionError(f"出于安全策略，禁止外发敏感文件: {resolved.name}")
-
-    allowed = [r.resolve() for r in get_allowed_roots()]
-    if not any(resolved == root or root in resolved.parents for root in allowed):
-        roots_desc = ", ".join(str(r) for r in allowed)
-        raise PermissionError(
-            f"出于安全策略，仅允许外发允许工作区目录内的文件（允许目录: {roots_desc}）。"
-        )
-    return resolved
+_validate_sendable_file = validate_sendable_file
 
 
 def _discover_providers() -> None:
@@ -230,7 +188,7 @@ def get_connector_status(platform: str, *, session_name: str | None = None) -> d
         "running": running,
         "pid": pid,
         "configured": is_connector_configured(spec.name),
-        "log_file": str(get_workspace_dir() / "logs" / f"pipe_{sess}.log"),
+        "log_file": str(daemon_log_file(sess)),
     }
 
 
@@ -250,7 +208,7 @@ def tail_connector_logs(platform: str, lines: int = 30, *, session_name: str | N
     if resp and resp.get("type") == "svc_logs" and resp.get("text"):
         svc_lines.extend(str(resp["text"]).splitlines())
 
-    daemon_log = get_workspace_dir() / "logs" / f"pipe_{sess}.log"
+    daemon_log = daemon_log_file(sess)
     if daemon_log.is_file():
         tag_prefixes = spec.log_tags if (spec and spec.log_tags) else (f"[{platform}]",)
         max_bytes = 256 * 1024
@@ -322,7 +280,7 @@ def start_connector_daemon(
         "status": st,
         "pid": resp.get("pid"),
         "error": resp.get("error", ""),
-        "log_file": str(get_workspace_dir() / "logs" / f"pipe_{session_name}.log"),
+        "log_file": str(daemon_log_file(session_name)),
     }
 
 
@@ -340,8 +298,8 @@ def stop_connector_daemon(platform: str, *, session_name: str | None = None) -> 
         auto_start=False,
         timeout=5.0,
     )
-    if resp and resp.get("status") == "stopped":
-        return {"status": "stopped", "pid": resp.get("pid")}
+    if resp and resp.get("status") in ("stopped", "stopping"):
+        return {"status": str(resp["status"]), "pid": resp.get("pid")}
     # Even when lai-daemon is not running, remove any persisted auto-start entry.
     remove_desired_service(sess, svc_key)
     return {"status": "not_running"}
@@ -437,6 +395,3 @@ class _ConnectorDaemonPlugin:
 
 
 register_connector_plugin(_ConnectorDaemonPlugin())
-
-# Ensure `/connect` slash command is registered whenever the connectors layer is loaded
-import connectors.commands as _connector_commands  # noqa: E402, F401

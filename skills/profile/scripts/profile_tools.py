@@ -115,24 +115,24 @@ def profile_get(target: str = "all") -> dict[str, Any]:
 def profile_set_name(name: str) -> dict[str, Any]:
     """Atomically update `name:` in `.lai/LAI.md` YAML frontmatter without altering persona content."""
     new_name = _sanitize_name(name)
-    lai_path, pairs, body = _read_lai_parts()
-
-    old_name = "LAI"
-    updated_pairs: list[tuple[str, str]] = []
-    found_name = False
-    for k, v in pairs:
-        if k.lower() == "name":
-            old_name = v or "LAI"
-            updated_pairs.append(("name", new_name))
-            found_name = True
-        else:
-            updated_pairs.append((k, v))
-    if not found_name:
-        updated_pairs.insert(0, ("name", new_name))
+    lai_path, _ = ensure_profile_files()
 
     from core.fs import atomic_write_text, file_lock
 
     with file_lock(lai_path.with_suffix(".lock")):
+        lai_path, pairs, body = _read_lai_parts()
+        old_name = "LAI"
+        updated_pairs: list[tuple[str, str]] = []
+        found_name = False
+        for k, v in pairs:
+            if k.lower() == "name":
+                old_name = v or "LAI"
+                updated_pairs.append(("name", new_name))
+                found_name = True
+            else:
+                updated_pairs.append((k, v))
+        if not found_name:
+            updated_pairs.insert(0, ("name", new_name))
         backup = _backup_if_exists(lai_path)
         atomic_write_text(lai_path, _render_lai_md(updated_pairs, body))
     return {
@@ -153,27 +153,28 @@ def profile_update_persona(content: str, mode: str = "append") -> dict[str, Any]
     if mode_norm not in ("append", "replace"):
         return {"error": f"不支持的 mode: {mode}（可选: append / replace）"}
 
-    lai_path, pairs, old_body = _read_lai_parts()
     # Strip accidental frontmatter if the model passed a full LAI.md document
     in_meta, clean_text = parse_frontmatter(text)
     if not clean_text:
         return {"error": "人设正文不能为空。"}
 
-    current_name = next((v for k, v in pairs if k.lower() == "name" and v), "LAI")
-    if not any(k.lower() == "name" for k, _ in pairs):
-        pairs.insert(0, ("name", in_meta.get("name") or current_name))
-
-    if mode_norm == "append":
-        addition = clean_text
-        if not addition.startswith(("#", "-", "*", "1.", "2.", "3.")):
-            addition = f"- {addition}"
-        new_body = f"{old_body}\n\n{addition}" if old_body else addition
-    else:
-        new_body = clean_text
-
+    lai_path, _ = ensure_profile_files()
     from core.fs import atomic_write_text, file_lock
 
     with file_lock(lai_path.with_suffix(".lock")):
+        lai_path, pairs, old_body = _read_lai_parts()
+        current_name = next((v for k, v in pairs if k.lower() == "name" and v), "LAI")
+        if not any(k.lower() == "name" for k, _ in pairs):
+            pairs.insert(0, ("name", in_meta.get("name") or current_name))
+
+        if mode_norm == "append":
+            addition = clean_text
+            if not addition.startswith(("#", "-", "*", "1.", "2.", "3.")):
+                addition = f"- {addition}"
+            new_body = f"{old_body}\n\n{addition}" if old_body else addition
+        else:
+            new_body = clean_text
+
         backup = _backup_if_exists(lai_path)
         atomic_write_text(lai_path, _render_lai_md(pairs, new_body))
     return {
@@ -196,19 +197,17 @@ def profile_update_rules(content: str, mode: str = "append") -> dict[str, Any]:
         return {"error": f"不支持的 mode: {mode}（可选: append / replace）"}
 
     _, agents_path = ensure_profile_files()
-    old_text = agents_path.read_text(encoding="utf-8", errors="replace").strip()
-
-    if mode_norm == "append":
-        addition = text
-        if not addition.startswith(("#", "-", "*", "1.", "2.", "3.")):
-            addition = f"- {addition}"
-        new_text = f"{old_text}\n{addition}\n" if old_text else f"# Agent Working Rules\n\n{addition}\n"
-    else:
-        new_text = text.rstrip() + "\n"
-
     from core.fs import atomic_write_text, file_lock
 
     with file_lock(agents_path.with_suffix(".lock")):
+        old_text = agents_path.read_text(encoding="utf-8", errors="replace").strip()
+        if mode_norm == "append":
+            addition = text
+            if not addition.startswith(("#", "-", "*", "1.", "2.", "3.")):
+                addition = f"- {addition}"
+            new_text = f"{old_text}\n{addition}\n" if old_text else f"# Agent Working Rules\n\n{addition}\n"
+        else:
+            new_text = text.rstrip() + "\n"
         backup = _backup_if_exists(agents_path)
         atomic_write_text(agents_path, new_text)
     return {

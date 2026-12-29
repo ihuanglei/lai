@@ -61,14 +61,15 @@ class ConfirmToolModal(ModalScreen[str]):
     def action_deny(self) -> None:
         self.dismiss("deny")
 
+    _BUTTON_DECISIONS = {
+        "btn-allow": "allow",
+        "btn-always": "always",
+        "btn-deny": "deny",
+    }
+
     @on(Button.Pressed)
     def _on_button(self, event: Button.Pressed) -> None:
-        if event.button.id == "btn-allow":
-            self.dismiss("allow")
-        elif event.button.id == "btn-always":
-            self.dismiss("always")
-        else:
-            self.dismiss("deny")
+        self.dismiss(self._BUTTON_DECISIONS.get(event.button.id or "", "deny"))
 
 
 class AskUserModal(ModalScreen[dict[str, Any]]):
@@ -94,7 +95,7 @@ class AskUserModal(ModalScreen[dict[str, Any]]):
             yield Static(f"❓ {rich_escape(self._question)}", classes="modal-title")
             if self._options:
                 opt_list = OptionList(
-                    *(Option(f"{idx}. {opt}", id=str(idx)) for idx, opt in enumerate(self._options, 1)),
+                    *(Option(f"{idx}. {rich_escape(opt)}", id=str(idx)) for idx, opt in enumerate(self._options, 1)),
                     id="ask-options",
                 )
                 yield opt_list
@@ -143,12 +144,13 @@ class AskUserModal(ModalScreen[dict[str, Any]]):
     def _on_input_submitted(self) -> None:
         self._submit_custom()
 
-    @on(Button.Pressed)
-    def _on_button(self, event: Button.Pressed) -> None:
-        if event.button.id == "btn-submit":
-            self._submit_custom()
-        else:
-            self.dismiss({"cancelled": True})
+    @on(Button.Pressed, "#btn-submit")
+    def _on_submit_pressed(self) -> None:
+        self._submit_custom()
+
+    @on(Button.Pressed, "#btn-cancel")
+    def _on_cancel_pressed(self) -> None:
+        self.action_cancel()
 
 
 class FormModal(ModalScreen[dict[str, str] | None]):
@@ -175,7 +177,7 @@ class FormModal(ModalScreen[dict[str, str] | None]):
             with VerticalScroll(classes="form-scroll"):
                 for idx, fld in enumerate(self._fields):
                     label = str(fld.get("label") or fld.get("key") or f"Field {idx + 1}")
-                    yield Label(label, classes="form-label")
+                    yield Label(rich_escape(label), classes="form-label")
                     yield Input(
                         value=str(fld.get("default") or ""),
                         placeholder=str(fld.get("placeholder") or ""),
@@ -208,18 +210,34 @@ class FormModal(ModalScreen[dict[str, str] | None]):
             val = raw_val if fld.get("secret") else raw_val.strip()
             if fld.get("required") and not val.strip():
                 label = str(fld.get("label") or key)
-                self.query_one("#form-error", Static).update(t("tui.form.required", label=label))
+                self.query_one("#form-error", Static).update(
+                    rich_escape(t("tui.form.required", label=label))
+                )
                 self.query_one(f"#form-field-{idx}", Input).focus()
                 return
             values[key] = val
         self.dismiss(values)
 
-    @on(Button.Pressed)
-    def _on_button(self, event: Button.Pressed) -> None:
-        if event.button.id == "btn-submit":
-            self._submit()
-        else:
-            self.action_cancel()
+    @on(Input.Submitted)
+    def _on_input_submitted(self, event: Input.Submitted) -> None:
+        fid = event.input.id or ""
+        if fid.startswith("form-field-"):
+            try:
+                idx = int(fid.rsplit("-", 1)[1])
+            except ValueError:
+                idx = len(self._fields) - 1
+            if idx + 1 < len(self._fields):
+                self.query_one(f"#form-field-{idx + 1}", Input).focus()
+                return
+        self._submit()
+
+    @on(Button.Pressed, "#btn-submit")
+    def _on_submit_pressed(self) -> None:
+        self._submit()
+
+    @on(Button.Pressed, "#btn-cancel")
+    def _on_cancel_pressed(self) -> None:
+        self.action_cancel()
 
 
 class ConfirmExitModal(ModalScreen[bool]):

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from connectors import manager as conn_mgr
-from core.commands import commands
+from core.commands import CommandRegistry, commands
 from core.events import ErrorEvent, InfoEvent, PanelEvent, WarningEvent
 from core.i18n import get_lang, t
 from core.protocols import UIAdapter
 from core.session import ChatSession
+
+_REGISTERED_REGISTRIES: set[int] = set()
 
 
 def _complete_connect(tokens: list[str], prefix: str) -> list[tuple[str, str]]:
@@ -35,12 +37,20 @@ def _connect_allow_while_busy(arg: str) -> bool:
     return len(tokens) >= 2 and tokens[1] in ("status", "logs")
 
 
-@commands.register(
-    "/connect",
-    "cmd.desc.connect",
-    completer=_complete_connect,
-    allow_while_busy=_connect_allow_while_busy,
-)
+def register_connector_commands(registry: CommandRegistry = commands) -> None:
+    """Explicitly and idempotently register `/connect` onto `registry`."""
+    reg_id = id(registry)
+    if reg_id in _REGISTERED_REGISTRIES:
+        return
+    _REGISTERED_REGISTRIES.add(reg_id)
+    registry.register(
+        "/connect",
+        "cmd.desc.connect",
+        completer=_complete_connect,
+        allow_while_busy=_connect_allow_while_busy,
+    )(cmd_connect)
+
+
 def cmd_connect(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     tokens = arg.strip().split()
     all_specs = conn_mgr.list_connectors()
@@ -101,7 +111,7 @@ def cmd_connect(session: ChatSession, ui: UIAdapter, arg: str) -> None:
 
     if action == "stop":
         res = conn_mgr.stop_connector_daemon(spec.name, session_name=session.session)
-        if res.get("status") == "stopped":
+        if res.get("status") in ("stopped", "stopping"):
             ui.on_event(InfoEvent(t("cmd.connect.stopped", title=spec.title, pid=res.get("pid"))))
         else:
             ui.on_event(InfoEvent(t("cmd.connect.not_running", title=spec.title)))

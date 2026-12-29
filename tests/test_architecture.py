@@ -26,7 +26,7 @@ def _iter_project_py_files() -> list[Path]:
 class ArchitectureTest(unittest.TestCase):
     def test_all_python_files_compile(self) -> None:
         for path in _iter_project_py_files():
-            py_compile.compile(str(path), doraise=True)
+            compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
     def test_core_and_ui_have_zero_skill_imports(self) -> None:
         for path in _iter_project_py_files():
@@ -78,11 +78,84 @@ class ArchitectureTest(unittest.TestCase):
                 continue
             used.update(key_re.findall(path.read_text(encoding="utf-8")))
         for k in en:
-            if k.startswith("cmd.desc."):
+            if k.startswith(("cmd.desc.", "colab.init.")):
                 used.add(k)
 
         self.assertEqual(used - set(en.keys()), set(), "Missing i18n keys")
         self.assertEqual(set(en.keys()) - used, set(), "Unused i18n keys")
+
+    def test_no_top_level_import_cycles(self) -> None:
+        from collections import defaultdict
+
+        def _mod_name(p: Path) -> str:
+            rel = p.relative_to(PROJECT_ROOT).with_suffix("")
+            parts = list(rel.parts)
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            return ".".join(parts)
+
+        all_mods = {
+            _mod_name(p): p
+            for p in _iter_project_py_files()
+            if p.relative_to(PROJECT_ROOT).parts[0] != "tests" and _mod_name(p)
+        }
+        edges: dict[str, set[str]] = defaultdict(set)
+        for m, p in all_mods.items():
+            tree = ast.parse(p.read_text(encoding="utf-8"))
+            for node in tree.body:
+                targets: list[str] = []
+                if isinstance(node, ast.Import):
+                    targets.extend(a.name for a in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    targets.append(node.module)
+                    for a in node.names:
+                        cand = f"{node.module}.{a.name}"
+                        if cand in all_mods:
+                            targets.append(cand)
+                for target in targets:
+                    parts = target.split(".")
+                    while parts:
+                        cand = ".".join(parts)
+                        if cand in all_mods and cand != m:
+                            edges[m].add(cand)
+                            break
+                        parts.pop()
+
+        # Tarjan SCC on top-level import graph
+        index = 0
+        stack: list[str] = []
+        on_stack: set[str] = set()
+        indices: dict[str, int] = {}
+        lowlink: dict[str, int] = {}
+        cycles: list[list[str]] = []
+
+        def _dfs(v: str) -> None:
+            nonlocal index
+            indices[v] = lowlink[v] = index
+            index += 1
+            stack.append(v)
+            on_stack.add(v)
+            for w in sorted(edges.get(v, ())):
+                if w not in indices:
+                    _dfs(w)
+                    lowlink[v] = min(lowlink[v], lowlink[w])
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+            if lowlink[v] == indices[v]:
+                comp: list[str] = []
+                while True:
+                    w = stack.pop()
+                    on_stack.remove(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                if len(comp) > 1:
+                    cycles.append(sorted(comp))
+
+        for v in sorted(all_mods):
+            if v not in indices:
+                _dfs(v)
+        self.assertEqual(cycles, [], f"Top-level import cycles detected: {cycles}")
 
     def test_skills_have_no_cross_skill_top_level_imports(self) -> None:
         for path in _iter_project_py_files():
@@ -91,11 +164,17 @@ class ArchitectureTest(unittest.TestCase):
                 continue
             own_skill = rel.parts[1]
             tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in tree.body:
+            for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("skills."):
                     parts = node.module.split(".")
                     if len(parts) >= 2 and parts[1] != own_skill:
-                        self.fail(f"{rel} must not top-level import sibling skill `{node.module}`")
+                        self.fail(f"{rel} must not import sibling skill `{node.module}`")
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith("skills."):
+                            parts = alias.name.split(".")
+                            if len(parts) >= 2 and parts[1] != own_skill:
+                                self.fail(f"{rel} must not import sibling skill `{alias.name}`")
 
     def test_core_and_ui_comments_and_docstrings_are_english(self) -> None:
         for path in _iter_project_py_files():

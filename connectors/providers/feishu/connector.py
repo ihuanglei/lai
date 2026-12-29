@@ -15,7 +15,7 @@ from typing import Any
 
 import config  # noqa: F401 - triggers `.env` loading
 from connectors.base import BaseConnector, ChannelBridge, ChannelCallbacks, IncomingMessage
-from core.session import append_error_log
+from core.logging import append_error_log
 from core.workspace import get_workspace_dir
 
 _FEISHU_MENTION_RE = re.compile(r"@_user_\d+\s*")
@@ -136,6 +136,7 @@ class FeishuConnector(BaseConnector):
         )
         self._default_users = sorted(allowed_users or set())
         self._default_chats = sorted(allowed_chats or set())
+        self._state_lock = threading.Lock()
         self._stopped = False
         self._ws_client: Any = None
         self._ws_loop: Any = None
@@ -237,6 +238,7 @@ class FeishuConnector(BaseConnector):
             raise RuntimeError(f"Feishu patch failed ({resp.code}): {resp.msg}")
 
     def send_file(self, chat_id: str, file_path: Path, caption: str = "") -> None:
+        from connectors.base import validate_sendable_file
         from lark_oapi.api.im.v1 import (  # type: ignore[import-not-found]
             CreateFileRequest,
             CreateFileRequestBody,
@@ -244,16 +246,17 @@ class FeishuConnector(BaseConnector):
             CreateMessageRequestBody,
         )
 
-        ext = file_path.suffix.lower().lstrip(".")
+        safe_path = validate_sendable_file(file_path)
+        ext = safe_path.suffix.lower().lstrip(".")
         file_type = ext if ext in ("xls", "xlsx", "doc", "docx", "ppt", "pptx", "pdf", "opus", "mp4") else "stream"
 
-        with open(file_path, "rb") as fh:
+        with open(safe_path, "rb") as fh:
             up_req = (
                 CreateFileRequest.builder()
                 .request_body(
                     CreateFileRequestBody.builder()
                     .file_type(file_type)
-                    .file_name(file_path.name)
+                    .file_name(safe_path.name)
                     .file(fh)
                     .build()
                 )
@@ -375,11 +378,12 @@ class FeishuConnector(BaseConnector):
         """Mark connector stopped so callbacks are ignored immediately and close underlying WS loop."""
         import asyncio
 
-        self._stopped = True
-        ws = self._ws_client
-        loop = self._ws_loop
-        self._ws_client = None
-        self._ws_loop = None
+        with self._state_lock:
+            self._stopped = True
+            ws = self._ws_client
+            loop = self._ws_loop
+            self._ws_client = None
+            self._ws_loop = None
         if ws is not None and hasattr(ws, "_auto_reconnect"):
             try:
                 setattr(ws, "_auto_reconnect", False)
@@ -387,15 +391,12 @@ class FeishuConnector(BaseConnector):
                 pass
         if loop is not None and not loop.is_closed():
             async def _graceful_shutdown() -> None:
+                # Close the underlying WebSocket transport directly instead of calling
+                # lark_oapi's private `_disconnect()`, which races with `_receive_message_loop`
+                # and raises `RuntimeError: Lock is not acquired.`.
                 if ws is not None:
-                    disconnect = getattr(ws, "_disconnect", None)
                     conn = getattr(ws, "_conn", None)
-                    if callable(disconnect):
-                        try:
-                            await disconnect()
-                        except Exception:
-                            pass
-                    elif conn is not None and hasattr(conn, "close"):
+                    if conn is not None and hasattr(conn, "close"):
                         try:
                             await conn.close()
                         except Exception:
@@ -415,12 +416,14 @@ class FeishuConnector(BaseConnector):
         import asyncio
         import lark_oapi.ws.client as lark_ws_client  # type: ignore[import-not-found]
 
-        self._stopped = False
-        # Bind a dedicated event loop to this worker thread so stop/restart works cleanly in lai-daemon
-        new_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(new_loop)
-        lark_ws_client.loop = new_loop
-        self._ws_loop = new_loop
+        with self._state_lock:
+            if self._stopped:
+                return
+            # Bind a dedicated event loop to this worker thread so stop/restart works cleanly in lai-daemon
+            new_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(new_loop)
+            lark_ws_client.loop = new_loop
+            self._ws_loop = new_loop
 
         event_handler = (
             self._lark.EventDispatcherHandler.builder("", "")
@@ -433,7 +436,15 @@ class FeishuConnector(BaseConnector):
             event_handler=event_handler,
             log_level=self._lark.LogLevel.INFO,
         )
-        self._ws_client = ws_client
+        with self._state_lock:
+            if self._stopped:
+                try:
+                    new_loop.close()
+                except Exception:
+                    pass
+                self._ws_loop = None
+                return
+            self._ws_client = ws_client
         if not self.bridge.allowed_users and not self.bridge.allowed_chats:
             print(
                 "[feishu] Warning: allowed_users is empty (all users who can reach the bot may chat). "

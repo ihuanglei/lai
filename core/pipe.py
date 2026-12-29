@@ -49,7 +49,7 @@ class PersistentColabPipe:
         self._io_lock = threading.Lock()
         self._stderr_lock = threading.Lock()
         self._stderr_thread: threading.Thread | None = None
-        self._active_sock: socket.socket | None = None
+        self._active_socks: set[socket.socket] = set()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
         self._closed_intentionally = False
         self.remote_model: str = ""
@@ -117,6 +117,8 @@ class PersistentColabPipe:
                         connect_remote=True,
                         timeout=timeout if (timeout is not None and timeout > 0) else 15.0,
                     )
+                    if self._closed_intentionally:
+                        return
                     self._daemon_info = info
                     self._daemon_ssh_alive = True
                     self._daemon_checked_at = time.monotonic()
@@ -294,9 +296,9 @@ class PersistentColabPipe:
         self._daemon_info = None
         self._daemon_ssh_alive = False
         with self._lock:
-            sock = self._active_sock
-            self._active_sock = None
-        if sock is not None:
+            socks = list(self._active_socks)
+            self._active_socks.clear()
+        for sock in socks:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except Exception:
@@ -320,6 +322,7 @@ class PersistentColabPipe:
         payload: dict[str, Any] | None = None,
         progress_runner: Callable[[str, Callable[[], Any]], Any] = _passthrough,
     ) -> Iterator[dict[str, Any]]:
+        self._closed_intentionally = False
         for attempt in range(2):
             if self._daemon_info is None:
                 self._daemon_info = read_daemon_info(self.session)
@@ -334,13 +337,14 @@ class PersistentColabPipe:
                 req["payload"] = payload
 
             got_any = False
+            saw_terminal = False
             try:
                 with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=15.0) as sock:
                     sock.settimeout(None)
                     with self._lock:
                         if self._closed_intentionally:
                             return
-                        self._active_sock = sock
+                        self._active_socks.add(sock)
                     try:
                         sock.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
                         with sock.makefile("r", encoding="utf-8", errors="replace") as rfile:
@@ -355,15 +359,20 @@ class PersistentColabPipe:
                                 except json.JSONDecodeError:
                                     continue
                                 got_any = True
-                                yield ev
                                 if ev.get("type") in ("done", "error", "status"):
+                                    saw_terminal = True
+                                yield ev
+                                if saw_terminal:
                                     return
                     finally:
                         with self._lock:
-                            if self._active_sock is sock:
-                                self._active_sock = None
+                            self._active_socks.discard(sock)
+                    if self._closed_intentionally:
+                        return
                     if not got_any:
                         raise ConnectionError(t("pipe.disconnected"))
+                    if not saw_terminal:
+                        raise RuntimeError(t("pipe.connection_lost", err="EOF"))
                     return
             except OSError as exc:
                 if self._closed_intentionally:

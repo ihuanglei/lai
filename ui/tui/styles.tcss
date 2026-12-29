@@ -668,3 +668,7 @@ ModalScreen {
     scrollbar-color: $border;
     scrollbar-background: transparent;
 }
+
+#composer-dock.-locked {
+    opacity: 0.45;
+}

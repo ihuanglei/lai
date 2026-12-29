@@ -28,8 +28,9 @@ from core.events import (
     WarningEvent,
 )
 from core.i18n import t
+from core.logging import append_daily_log
 from core.protocols import UIAdapter
-from core.session import ChatSession, append_daily_log
+from core.session import ChatSession
 
 STEP_CHECKPOINT = 10
 
@@ -52,6 +53,7 @@ _TRANSIENT_ERROR_MARKERS = (
     "connection aborted",
     "unexpected eof",
     "pipe closed",
+    "insufficient_system_resource",
 )
 
 
@@ -91,6 +93,28 @@ class ToolCallContext:
     result_event_emitted: bool = False
 
 
+@dataclass
+class StepResponse:
+    """Normalized result of a single model invocation."""
+
+    reply: str = ""
+    clean_reply: str = ""
+    thought: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    ok: bool = True
+    error: str = ""
+    interrupted: bool = False
+    traceback: str = ""
+
+
+@dataclass
+class RetryDirective:
+    """Directive returned by `LoopHook.on_model_response` to re-run the model call."""
+
+    think_override: bool | None = None
+    keep_tools: bool = True
+
+
 class LoopHook:
     """Base protocol for AgentEngine lifecycle hooks. Override only what you need."""
 
@@ -103,6 +127,15 @@ class LoopHook:
     def on_request_error(self, ctx: TurnContext, error: str, attempt: int) -> bool:
         """Handle a failed remote LLM request. Return True to retry the step."""
         return False
+
+    def on_model_response(
+        self,
+        ctx: TurnContext,
+        response: StepResponse,
+        attempt: int,
+    ) -> RetryDirective | None:
+        """Inspect a successful model response. Return a RetryDirective to re-run the step."""
+        return None
 
     def on_tool_pre_execute(self, ctx: TurnContext, call: ToolCallContext) -> None:
         return None
@@ -154,7 +187,11 @@ class CompactionHook(LoopHook):
             )
             if compact_res.compacted:
                 self._emit_compact_divider(ctx, compact_res)
+            elif compact_res.reason == "cancelled":
+                return
 
+        if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+            return
         if not self._warned_this_turn:
             chars = ctx.session.total_chars()
             warn_threshold = max(12000, int(ctx_size * 2.2))
@@ -200,6 +237,25 @@ class TransientRetryHook(LoopHook):
         except Exception:
             pass
         return True
+
+
+class EmptyResponseRecoveryHook(LoopHook):
+    """Retry once with `think=False` when a model finishes reasoning without content or tool calls."""
+
+    def __init__(self, max_retries: int = 1) -> None:
+        self.max_retries = max(0, int(max_retries))
+
+    def on_model_response(
+        self,
+        ctx: TurnContext,
+        response: StepResponse,
+        attempt: int,
+    ) -> RetryDirective | None:
+        if attempt >= self.max_retries:
+            return None
+        if not response.tool_calls and not response.clean_reply and response.thought.strip():
+            return RetryDirective(think_override=False, keep_tools=True)
+        return None
 
 
 class PermissionHook(LoopHook):
@@ -333,6 +389,7 @@ def default_hooks(*, interactive: bool = True, step_checkpoint: int = STEP_CHECK
     hooks: list[LoopHook] = [
         CompactionHook(),
         TransientRetryHook(),
+        EmptyResponseRecoveryHook(),
         PermissionHook(),
         ExportHook(),
         PersistenceHook(),

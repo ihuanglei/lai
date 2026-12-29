@@ -15,7 +15,7 @@ from core.i18n import t
 from core.workspace import get_workspace_dir
 from core.workspace import PROJECT_ROOT
 
-FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n(.*)$", re.DOTALL)
+FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
 
 # Context-local active UIAdapter (thread- and task-isolated for concurrent daemon services)
 _ACTIVE_UI_VAR: contextvars.ContextVar[Any] = contextvars.ContextVar("lai_active_ui", default=None)
@@ -165,77 +165,78 @@ class SkillRegistry:
         self._ui = ui
 
     def discover(self) -> None:
-        self.skills.clear()
-        self._skill_map.clear()
-        self._active_tools.clear()
-        self._module_cache.clear()
+        with self._lock:
+            self.skills.clear()
+            self._skill_map.clear()
+            self._active_tools.clear()
+            self._module_cache.clear()
 
-        for base_dir in self._skill_search_dirs():
-            if not base_dir.is_dir():
-                continue
-            for child in sorted(base_dir.iterdir()):
-                if not child.is_dir() or child.name.startswith(("_", ".")):
+            for base_dir in self._skill_search_dirs():
+                if not base_dir.is_dir():
                     continue
-                skill_md = child / "SKILL.md"
-                if not skill_md.is_file():
-                    continue
+                for child in sorted(base_dir.iterdir()):
+                    if not child.is_dir() or child.name.startswith(("_", ".")):
+                        continue
+                    skill_md = child / "SKILL.md"
+                    if not skill_md.is_file():
+                        continue
 
-                meta, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
-                if meta.get("enabled") is False:
-                    continue
+                    meta, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+                    if meta.get("enabled") is False:
+                        continue
 
-                name = str(meta.get("name") or child.name)
-                title = str(meta.get("title") or meta.get("display_name") or "").strip()
-                desc = str(meta.get("description") or "")
-                entry = str(meta.get("entry") or "").strip()
-                raw_req = str(meta.get("requires") or "").strip()
-                requires = [r.strip() for r in re.split(r"[\s,，]+", raw_req) if r.strip()]
-                kind = str(meta.get("kind") or ("domain" if requires else "tool")).strip().lower()
-                default_confirm = bool(meta.get("confirm", True))
-                eager = bool(meta.get("eager", False))
-                cmd_raw = str(meta.get("command") or "").strip()
-                cmd_meta: SkillCommandMeta | None = None
-                if cmd_raw.startswith("/"):
-                    raw_ro = str(meta.get("command_readonly") or "").strip()
-                    ro_subs: tuple[str, ...] = ()
-                    if raw_ro:
-                        ro_subs = tuple(
-                            "" if tok in ("*", "default", '""') else tok.lower()
-                            for tok in (p.strip() for p in raw_ro.split(","))
-                            if tok
+                    name = str(meta.get("name") or child.name)
+                    title = str(meta.get("title") or meta.get("display_name") or "").strip()
+                    desc = str(meta.get("description") or "")
+                    entry = str(meta.get("entry") or "").strip()
+                    raw_req = str(meta.get("requires") or "").strip()
+                    requires = [r.strip() for r in re.split(r"[\s,，]+", raw_req) if r.strip()]
+                    kind = str(meta.get("kind") or ("domain" if requires else "tool")).strip().lower()
+                    default_confirm = bool(meta.get("confirm", True))
+                    eager = bool(meta.get("eager", False))
+                    cmd_raw = str(meta.get("command") or "").strip()
+                    cmd_meta: SkillCommandMeta | None = None
+                    if cmd_raw.startswith("/"):
+                        raw_ro = str(meta.get("command_readonly") or "").strip()
+                        ro_subs: tuple[str, ...] = ()
+                        if raw_ro:
+                            ro_subs = tuple(
+                                "" if tok in ("*", "default", '""') else tok.lower()
+                                for tok in (p.strip() for p in raw_ro.split(","))
+                                if tok
+                            )
+                        cmd_meta = SkillCommandMeta(
+                            name=cmd_raw.lower(),
+                            description=str(meta.get("command_desc") or desc),
+                            skill_name=name,
+                            takes_arg=bool(meta.get("command_takes_arg", False)),
+                            desc_key=str(meta.get("command_desc_key") or "").strip(),
+                            readonly_subcommands=ro_subs,
                         )
-                    cmd_meta = SkillCommandMeta(
-                        name=cmd_raw.lower(),
-                        description=str(meta.get("command_desc") or desc),
-                        skill_name=name,
-                        takes_arg=bool(meta.get("command_takes_arg", False)),
-                        desc_key=str(meta.get("command_desc_key") or "").strip(),
-                        readonly_subcommands=ro_subs,
+
+                    item = SkillMeta(
+                        name=name,
+                        title=title,
+                        description=desc,
+                        path=child,
+                        skill_md_path=skill_md,
+                        entry=entry,
+                        kind=kind,
+                        requires=requires,
+                        default_confirm=default_confirm,
+                        eager=eager,
+                        command=cmd_meta,
                     )
+                    if name in self._skill_map:
+                        self.skills = [s for s in self.skills if s.name != name]
+                    self.skills.append(item)
+                    self._skill_map[name] = item
 
-                item = SkillMeta(
-                    name=name,
-                    title=title,
-                    description=desc,
-                    path=child,
-                    skill_md_path=skill_md,
-                    entry=entry,
-                    kind=kind,
-                    requires=requires,
-                    default_confirm=default_confirm,
-                    eager=eager,
-                    command=cmd_meta,
-                )
-                if name in self._skill_map:
-                    self.skills = [s for s in self.skills if s.name != name]
-                self.skills.append(item)
-                self._skill_map[name] = item
-
-        self._activate_eager_skills()
+            self._activate_eager_skills()
 
     def _activate_eager_skills(self) -> None:
         """Pre-activate lightweight skills declared with `eager: true` so tools are ready immediately."""
-        for sk in self.skills:
+        for sk in list(self.skills):
             if sk.eager and not sk.activated:
                 try:
                     self.activate(sk.name)
@@ -243,12 +244,18 @@ class SkillRegistry:
                     pass
 
     def reset_active(self) -> None:
-        self._active_tools.clear()
-        for sk in self.skills:
-            sk.activated = False
-            sk.instructions = ""
-            sk.tools.clear()
-        self._activate_eager_skills()
+        with self._lock:
+            self._active_tools.clear()
+            for sk in self.skills:
+                sk.activated = False
+                sk.instructions = ""
+                sk.tools.clear()
+            self._activate_eager_skills()
+
+    def snapshot_skills(self) -> list[tuple[SkillMeta, bool, list[ToolSpec]]]:
+        """Return a thread-safe snapshot of `(skill, is_active, tools)` for display."""
+        with self._lock:
+            return [(sk, sk.activated, list(sk.tools)) for sk in list(self.skills)]
 
     def _resolve_entry_file(self, skill: SkillMeta) -> Path | None:
         if skill.entry:
@@ -261,16 +268,17 @@ class SkillRegistry:
 
     def _load_entry_module(self, script_path: Path, skill: SkillMeta) -> Any:
         """Load and cache a skill's entry module so tools and slash commands share one instance."""
-        if skill.name in self._module_cache:
-            return self._module_cache[skill.name]
-        mod_name = f"lai_skill_{skill.name}_entry"
-        spec = importlib.util.spec_from_file_location(mod_name, script_path)
-        if spec is None or spec.loader is None:
-            return None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        self._module_cache[skill.name] = module
-        return module
+        with self._lock:
+            if skill.name in self._module_cache:
+                return self._module_cache[skill.name]
+            mod_name = f"lai_skill_{skill.name}_entry"
+            spec = importlib.util.spec_from_file_location(mod_name, script_path)
+            if spec is None or spec.loader is None:
+                return None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self._module_cache[skill.name] = module
+            return module
 
     def _sync_command_handlers(self, module: Any, skill: SkillMeta) -> None:
         raw_commands = getattr(module, "COMMANDS", {}) if module is not None else {}
@@ -318,7 +326,8 @@ class SkillRegistry:
 
     def skill_commands(self) -> list[SkillCommandMeta]:
         """Return optional slash commands declared by discovered skills."""
-        return [sk.command for sk in self.skills if sk.command is not None]
+        with self._lock:
+            return [sk.command for sk in self.skills if sk.command is not None]
 
     def dispatch_skill_command(
         self,
@@ -329,19 +338,21 @@ class SkillRegistry:
     ) -> tuple[bool, str | None]:
         """Lazily load and execute a skill-contributed slash command if registered."""
         key = cmd_name.lower()
-        for sk in self.skills:
-            if sk.command is None or sk.command.name != key:
-                continue
-            if key not in sk.command_handlers:
-                entry_file = self._resolve_entry_file(sk)
-                if entry_file is not None:
-                    module = self._load_entry_module(entry_file, sk)
-                    self._sync_command_handlers(module, sk)
-            handler = sk.command_handlers.get(key)
-            if handler is None:
-                return False, None
-            return True, handler(session, ui, arg)
-        return False, None
+        handler: Callable[..., Any] | None = None
+        with self._lock:
+            for sk in self.skills:
+                if sk.command is None or sk.command.name != key:
+                    continue
+                if key not in sk.command_handlers:
+                    entry_file = self._resolve_entry_file(sk)
+                    if entry_file is not None:
+                        module = self._load_entry_module(entry_file, sk)
+                        self._sync_command_handlers(module, sk)
+                handler = sk.command_handlers.get(key)
+                break
+        if handler is None:
+            return False, None
+        return True, handler(session, ui, arg)
 
     def _activate_single(self, skill: SkillMeta) -> None:
         with self._lock:
@@ -374,13 +385,21 @@ class SkillRegistry:
 
         # Avoid re-injecting thousands of instruction chars when the model reloads an already-active skill
         if is_root_call and skill.activated:
-            dep_tools: list[str] = [tool.name for tool in skill.tools]
-            for dep_name in skill.requires:
-                dep_skill = self._skill_map.get(dep_name)
-                if dep_skill is not None:
-                    for tool in dep_skill.tools:
-                        if tool.name not in dep_tools:
-                            dep_tools.append(tool.name)
+            dep_tools: list[str] = []
+            seen_deps: set[str] = set()
+            stack = [skill]
+            while stack:
+                cur = stack.pop()
+                if cur.name in seen_deps:
+                    continue
+                seen_deps.add(cur.name)
+                for tool in cur.tools:
+                    if tool.name not in dep_tools:
+                        dep_tools.append(tool.name)
+                for dep_name in cur.requires:
+                    dep_skill = self._skill_map.get(dep_name)
+                    if dep_skill is not None and dep_skill.name not in seen_deps:
+                        stack.append(dep_skill)
             return {
                 "skill": skill.name,
                 "status": "already_active",
@@ -399,13 +418,22 @@ class SkillRegistry:
             if dep_skill is None or dep_name in visited:
                 continue
             was_active = dep_skill.activated
-            self.activate(dep_name, _visited=visited)
-            activated_deps.append(dep_name)
+            dep_res = self.activate(dep_name, _visited=visited)
+            if dep_name not in activated_deps:
+                activated_deps.append(dep_name)
+            for sub_dep in dep_res.get("activated_dependencies") or []:
+                if sub_dep not in activated_deps:
+                    activated_deps.append(sub_dep)
+            for tool_name in dep_res.get("unlocked_tools") or []:
+                if tool_name not in unlocked:
+                    unlocked.append(tool_name)
             for tool in dep_skill.tools:
                 if tool.name not in unlocked:
                     unlocked.append(tool.name)
-            if not was_active and dep_skill.instructions:
-                dep_instructions.append(f"## 依赖技能说明：{dep_name}\n{dep_skill.instructions}")
+            if not was_active:
+                dep_body = str(dep_res.get("instructions") or dep_skill.instructions or "").strip()
+                if dep_body:
+                    dep_instructions.append(f"## 依赖技能说明：{dep_name}\n{dep_body}")
 
         refs_dir = skill.path / "references"
         ref_files = (
@@ -512,8 +540,9 @@ class SkillRegistry:
 
     def skill_display_name(self, skill_name: str) -> str:
         """Resolve a skill's friendly display title, falling back to its machine name."""
-        sk = self._skill_map.get(skill_name)
-        return sk.display_name if sk is not None else skill_name
+        with self._lock:
+            sk = self._skill_map.get(skill_name)
+            return sk.display_name if sk is not None else skill_name
 
     def tool_display_name(self, name: str, arguments: dict[str, Any] | None = None) -> str:
         """Resolve a tool's skill-defined display label, falling back to its raw name."""
@@ -544,8 +573,10 @@ class SkillRegistry:
 
     def system_prompt_appendix(self) -> str:
         """Inject generic routing guidelines and auto-grouped Skill metadata (zero domain hardcoding)."""
-        domain_skills = [s for s in self.skills if s.kind == "domain"]
-        base_skills = [s for s in self.skills if s.kind != "domain"]
+        with self._lock:
+            skills_snapshot = list(self.skills)
+        domain_skills = [s for s in skills_snapshot if s.kind == "domain"]
+        base_skills = [s for s in skills_snapshot if s.kind != "domain"]
 
         lines = [
             "\n\n---\n## 交互与本地技能调度原则",

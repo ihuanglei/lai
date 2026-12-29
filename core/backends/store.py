@@ -193,17 +193,17 @@ def is_model_configured(name: str) -> bool:
 
 def get_active_model_name() -> str:
     """Return the canonical active target (`LAI_MODEL_PROFILE` env overrides `.secrets.json`)."""
-    env_name = os.getenv("LAI_MODEL_PROFILE", "").strip().lower()
+    env_name = os.getenv("LAI_MODEL_PROFILE", "").strip()
     if env_name:
         resolved = resolve_model_target(env_name)
-        if resolved is not None:
+        if resolved is not None and is_model_configured(resolved[0].name):
             return canonical_model_id(*resolved)
     models_sec = read_secrets().get("models")
     if isinstance(models_sec, dict):
-        active = str(models_sec.get("active") or "").strip().lower()
+        active = str(models_sec.get("active") or "").strip()
         if active:
             resolved = resolve_model_target(active)
-            if resolved is not None:
+            if resolved is not None and is_model_configured(resolved[0].name):
                 return canonical_model_id(*resolved)
     return DEFAULT_MODEL_NAME
 

@@ -167,21 +167,28 @@ def load_attachment(path: Path) -> Attachment:
             image_b64=base64.b64encode(img_bytes).decode("ascii"),
         )
 
-    raw_bytes = target.read_bytes()
-    if b"\x00" in raw_bytes[:8192]:
-        raise ValueError(
-            f"Unsupported binary format for native attachment: {target.name} (only images and plain text are handled natively; use a Skill for complex documents)."
-        )
+    file_size = target.stat().st_size
+    max_read_bytes = MAX_TEXT_ATTACHMENT_CHARS * 4 + 4096
+    with open(target, "rb") as fh:
+        head = fh.read(8192)
+        if b"\x00" in head:
+            raise ValueError(
+                f"Unsupported binary format for native attachment: {target.name} (only images and plain text are handled natively; use a Skill for complex documents)."
+            )
+        rest = fh.read(max(0, max_read_bytes - len(head)))
+        truncated_bytes = bool(fh.read(1))
+    raw_bytes = head + rest
 
     text = raw_bytes.decode("utf-8", errors="replace")
-    if len(text) > MAX_TEXT_ATTACHMENT_CHARS:
-        text = text[:MAX_TEXT_ATTACHMENT_CHARS] + f"\n\n... [truncated, total {len(text):,} chars]"
+    if len(text) > MAX_TEXT_ATTACHMENT_CHARS or truncated_bytes:
+        total_desc = f"{file_size:,} bytes" if truncated_bytes else f"{len(text):,} chars"
+        text = text[:MAX_TEXT_ATTACHMENT_CHARS] + f"\n\n... [truncated, total {total_desc}]"
     mime = mimetypes.guess_type(target.name)[0] or "text/plain"
     return Attachment(
         kind="file",
         name=target.name,
         path=target,
-        size_bytes=target.stat().st_size,
+        size_bytes=file_size,
         mime=mime,
         text_content=text,
     )
@@ -199,7 +206,17 @@ def extract_local_paths_from_paste(raw_text: str) -> list[Path]:
             return None
         if tok.startswith("file://"):
             tok = urllib.parse.unquote(tok[7:])
-        if not (tok.startswith("/") or tok.startswith("~/") or tok.startswith("./")):
+            if os.name == "nt" and len(tok) >= 3 and tok[0] == "/" and tok[2] == ":":
+                tok = tok[1:]
+        is_windows_path = (
+            os.name == "nt"
+            and (
+                (len(tok) >= 3 and tok[0].isalpha() and tok[1] == ":" and tok[2] in ("\\", "/"))
+                or tok.startswith("\\\\")
+                or tok.startswith(".\\")
+            )
+        )
+        if not (tok.startswith("/") or tok.startswith("~/") or tok.startswith("./") or is_windows_path):
             return None
         try:
             p = Path(tok).expanduser()

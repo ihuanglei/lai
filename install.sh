@@ -53,6 +53,7 @@ else
   git clone --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
 fi
 
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
 chmod +x "${INSTALL_DIR}/lai.sh"
 
 # 3. Create .venv and install Python dependencies

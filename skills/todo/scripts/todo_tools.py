@@ -91,7 +91,7 @@ def _load_todos(path: Path) -> list[TodoItem]:
     used_ids: set[int] = set()
     next_fallback_id = 1
 
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         m = _TODO_LINE_RE.match(line)
         if not m:
             continue
@@ -245,7 +245,7 @@ def todo_add(
     tags: str = "",
 ) -> dict[str, Any]:
     """Add a new local TODO item to `.lai/TODO.md`."""
-    clean_title = (title or "").strip()
+    clean_title = re.sub(r"[\r\n]+", " ", (title or "")).strip()
     if not clean_title:
         raise ValueError("待办内容不能为空。")
 

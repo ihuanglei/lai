@@ -37,7 +37,7 @@ def get_allowed_roots() -> list[Path]:
         lai_dir = ensure_workspace_root(p)
         if lai_dir not in roots:
             roots.append(lai_dir)
-    return roots
+    return roots or [ensure_workspace_root(PROJECT_ROOT)]
 
 
 def get_workspace_dir() -> Path:

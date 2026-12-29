@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from core.fs import atomic_write_json, file_lock
+from core.logging import append_error_log
 from core.workspace import get_workspace_dir
 
 VALID_KINDS = ("once", "daily", "weekdays")
@@ -97,7 +98,7 @@ def add_schedule(
     when: str = "",
     message: str,
     action: str = "notify",
-    platform: str = "feishu",
+    platform: str = "",
     target: str = "",
     label: str = "",
     delay_minutes: int | None = None,
@@ -134,7 +135,7 @@ def add_schedule(
             "action": act,
             "message": msg,
             "label": (label or msg[:40]).strip(),
-            "platform": (platform or "feishu").strip().lower(),
+            "platform": (platform or "").strip().lower(),
             "target": (target or "").strip(),
             "enabled": True,
             "created_at": now_iso,
@@ -268,6 +269,7 @@ class SchedulerService:
         remote_dir: str = "/content/lai",
         pipe_provider: Callable[[], Any] | None = None,
         sender: Callable[[str, str, str], dict[str, Any]] | None = None,
+        agent_runner: Callable[[str], str] | None = None,
         poll_interval: float = DEFAULT_POLL_INTERVAL_SEC,
         log_fn: Callable[[str], None] | None = None,
     ) -> None:
@@ -275,6 +277,7 @@ class SchedulerService:
         self.remote_dir = remote_dir
         self._pipe_provider = pipe_provider
         self._sender = sender
+        self._agent_runner = agent_runner
         self.poll_interval = max(1.0, float(poll_interval))
         self._log = log_fn or (lambda msg: print(f"[scheduler] {msg}", flush=True))
 
@@ -331,8 +334,6 @@ class SchedulerService:
                 self.tick_once(async_dispatch=True)
             except Exception as exc:
                 self.last_error = str(exc)
-                from core.session import append_error_log
-
                 append_error_log("scheduler.tick", str(exc), traceback.format_exc())
             sleep_sec = seconds_until_next_due(
                 _load_raw(),
@@ -341,12 +342,14 @@ class SchedulerService:
             )
             self._stop_event.wait(sleep_sec)
 
-    def _record_task_error(self, task_id: int, err_str: str) -> None:
+    def _record_task_error(self, task_id: int, err_str: str, created_at: str = "") -> None:
         try:
             with _schedules_lock():
                 items = _load_raw(strict=True)
                 for it in items:
-                    if int(it.get("id", 0)) == task_id:
+                    if int(it.get("id", 0)) == task_id and (
+                        not created_at or str(it.get("created_at", "")) == created_at
+                    ):
                         it["last_error"] = err_str
                         _save_raw(items)
                         break
@@ -369,42 +372,21 @@ class SchedulerService:
         except Exception as exc:
             err_str = str(exc) or exc.__class__.__name__
             self.last_error = err_str
-            self._record_task_error(tid, err_str)
-            from core.session import append_error_log
-
+            self._record_task_error(tid, err_str, created_at=str(task_snapshot.get("created_at", "")))
             append_error_log(f"scheduler.task#{tid}", err_str, traceback.format_exc())
             self._log(f"Task #{tid} failed: {err_str}")
 
     def _execute_task(self, task: dict[str, Any]) -> None:
         action = str(task.get("action", "notify"))
         message = str(task.get("message", "")).strip()
-        platform = str(task.get("platform", "feishu")).strip()
+        platform = str(task.get("platform", "")).strip()
         target = str(task.get("target", "")).strip()
 
         if action == "agent":
-            from core.backends import get_active_model_name, resolve_model_target
-            from core.engine import AgentEngine
-            from core.hooks import default_hooks
-            from core.protocols import HeadlessUIAdapter
-            from core.session import ChatSession
-
-            sess = ChatSession(
-                session=self.session_name,
-                remote_dir=self.remote_dir,
-                think=False,
-                persist=False,
-            )
-            try:
-                resolved = resolve_model_target(get_active_model_name())
-                active_spec = resolved[0] if resolved is not None else None
-                if self._pipe_provider is not None and active_spec and active_spec.uses_local_daemon:
-                    sess.remote_pipe = self._pipe_provider()
-                ui = HeadlessUIAdapter(auto_approve=False)
-                engine = AgentEngine(sess, ui, hooks=default_hooks(interactive=False))
-                answer = engine.run_turn(message)
-                outbound = answer.strip() or f"⏰ 定时任务执行完成：{task.get('label') or message}"
-            finally:
-                sess.close()
+            if self._agent_runner is None:
+                raise RuntimeError("No agent runner registered in scheduler service.")
+            answer = self._agent_runner(message)
+            outbound = answer.strip() or f"⏰ 定时任务执行完成：{task.get('label') or message}"
         else:
             outbound = f"⏰ **定时提醒**\n\n{message}"
 

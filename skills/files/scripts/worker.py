@@ -187,6 +187,24 @@ def _search_with_rg(
     matches: list[dict[str, Any]] = []
     truncated = False
     assert proc.stdout is not None
+    err_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            data = proc.stderr.read(8192)
+            if data:
+                err_chunks.append(data)
+            while proc.stderr.read(8192):
+                pass
+        except Exception:
+            pass
+
+    import threading
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
     err_text = ""
     try:
         for line in proc.stdout:
@@ -225,11 +243,9 @@ def _search_with_rg(
             proc.stdout.close()
         except Exception:
             pass
-        if not truncated and proc.stderr is not None:
-            try:
-                err_text = proc.stderr.read().strip()
-            except Exception:
-                pass
+        err_thread.join(timeout=2.0)
+        if not truncated:
+            err_text = "".join(err_chunks).strip()
         if proc.stderr is not None:
             try:
                 proc.stderr.close()
@@ -290,6 +306,24 @@ def _search_with_grep(
     truncated = False
     assert proc.stdout is not None
     grep_line_re = re.compile(r"^(.+?):(\d+):(.*)$")
+    err_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            data = proc.stderr.read(8192)
+            if data:
+                err_chunks.append(data)
+            while proc.stderr.read(8192):
+                pass
+        except Exception:
+            pass
+
+    import threading
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
     err_text = ""
     try:
         for raw_line in proc.stdout:
@@ -319,11 +353,9 @@ def _search_with_grep(
             proc.stdout.close()
         except Exception:
             pass
-        if not truncated and proc.stderr is not None:
-            try:
-                err_text = proc.stderr.read().strip()
-            except Exception:
-                pass
+        err_thread.join(timeout=2.0)
+        if not truncated:
+            err_text = "".join(err_chunks).strip()
         if proc.stderr is not None:
             try:
                 proc.stderr.close()
@@ -578,16 +610,19 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("缺少参数 path")
         target, root = _resolve_in_roots(raw_path, roots)
 
-        existing = target.read_text(encoding="utf-8") if target.is_file() else ""
-        if add_timestamp:
-            ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-            block = f"\n\n### {ts}\n{content.strip()}\n"
-        else:
-            sep = "\n" if existing and not existing.endswith("\n") else ""
-            block = f"{sep}{content.strip()}\n"
+        from core.fs import file_lock
 
-        new_text = (existing.rstrip("\n") + block).lstrip("\n")
-        _atomic_write(target, new_text)
+        with file_lock(target.with_suffix(".lock")):
+            existing = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+            if add_timestamp:
+                ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+                block = f"\n\n### {ts}\n{content.strip()}\n"
+            else:
+                sep = "\n" if existing and not existing.endswith("\n") else ""
+                block = f"{sep}{content.strip()}\n"
+
+            new_text = (existing.rstrip("\n") + block).lstrip("\n")
+            _atomic_write(target, new_text)
         return {
             "status": "appended",
             "path": str(target.relative_to(root)),

@@ -25,14 +25,64 @@ from core.events import (
     ThinkingEvent,
     WarningEvent,
 )
+from core.i18n import t
+from core.logging import append_error_log
 from core.protocols import UIAdapter
-from core.session import ChatSession, append_error_log
+from core.session import ChatSession
+from core.workspace import get_allowed_roots
 
 T = TypeVar("T")
 
 _RICH_TAG_RE = re.compile(r"\[/?[a-zA-Z0-9_# =]+\]")
 _DEDUP_LIMIT = 512
 _INTERACTION_TIMEOUT_SEC = 60.0
+_FORBIDDEN_SEND_NAMES = frozenset(
+    {
+        ".env",
+        ".secrets.json",
+        ".secrets.lock",
+        ".netrc",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "known_hosts",
+        "authorized_keys",
+    }
+)
+_FORBIDDEN_SEND_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"})
+
+
+def validate_sendable_file(raw_path: str | Path) -> Path:
+    """Enforce workspace root confinement and sensitive-file denylist before uploading a local file."""
+    candidate = Path(raw_path).expanduser()
+    resolved = candidate.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"找不到本地文件: {resolved}")
+
+    parts_lower = {p.lower() for p in resolved.parts}
+    name_lower = resolved.name.lower()
+    is_daemon_state = (
+        name_lower.endswith(".json")
+        and (name_lower.startswith("pipe_") or name_lower.startswith("daemon_services_"))
+    )
+    if (
+        name_lower in _FORBIDDEN_SEND_NAMES
+        or name_lower.startswith(".env.")
+        or is_daemon_state
+        or resolved.suffix.lower() in _FORBIDDEN_SEND_SUFFIXES
+        or ".ssh" in parts_lower
+        or ".gnupg" in parts_lower
+    ):
+        raise PermissionError(f"出于安全策略，禁止外发敏感文件: {resolved.name}")
+
+    allowed = [r.resolve() for r in get_allowed_roots()]
+    if not any(resolved == root or root in resolved.parents for root in allowed):
+        roots_desc = ", ".join(str(r) for r in allowed)
+        raise PermissionError(
+            f"出于安全策略，仅允许外发允许工作区目录内的文件（允许目录: {roots_desc}）。"
+        )
+    return resolved
 
 
 def strip_rich_markup(text: str) -> str:
@@ -159,10 +209,11 @@ class ChannelUIAdapter(UIAdapter):
                 if event.row_count is not None:
                     caption += f" ({event.row_count:,} rows)"
                 try:
-                    self.callbacks.send_file(self.chat_id, event.file_path, caption)
+                    safe_path = validate_sendable_file(event.file_path)
+                    self.callbacks.send_file(self.chat_id, safe_path, caption)
                 except Exception as exc:
                     append_error_log("connector.send_file", str(exc), traceback.format_exc())
-                    self.notices.append(f"⚠️ 文件回传失败: {exc}")
+                    self.notices.append(f"⚠️ {t('connector.send_file_failed', err=exc)}")
 
     def run_with_progress(self, label: str, fn: Callable[[], T]) -> T:
         return fn()
@@ -298,6 +349,9 @@ class ChannelBridge:
         self._chat_locks_guard = threading.Lock()
         self._pending: dict[str, _PendingInteraction] = {}
         self._pending_lock = threading.Lock()
+        from connectors.commands import register_connector_commands
+
+        register_connector_commands(commands)
         self._seen_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._seen_lock = threading.Lock()
 
@@ -412,8 +466,9 @@ class ChannelBridge:
             waiter = self._pending.get(msg.chat_id)
             if waiter is None:
                 return False
-            if waiter.user_id and msg.user_id and waiter.user_id != msg.user_id:
+            if waiter.user_id and waiter.user_id != msg.user_id:
                 return False
+            self._pending.pop(msg.chat_id, None)
             waiter.resolve(msg.text)
             return True
 
@@ -444,7 +499,7 @@ class ChannelBridge:
         if not text.startswith("/"):
             try:
                 placeholder_id = self.callbacks.send_text(
-                    msg.chat_id, "⏳ 正在思考...", msg.reply_to_id
+                    msg.chat_id, f"⏳ {t('connector.thinking')}", msg.reply_to_id
                 )
             except Exception:
                 placeholder_id = ""
@@ -471,14 +526,14 @@ class ChannelBridge:
                             self._sync_session_backend(msg.chat_id, session)
                     reply_body = "\n\n".join(ui.notices).strip()
                     if not handled:
-                        reply_body = f"未知命令 `{text}`，输入 `/help` 查看全部可用命令。"
-                    final_text = reply_body or "✓ 已完成。"
+                        reply_body = t("connector.unknown_cmd", cmd=text)
+                    final_text = reply_body or t("connector.cmd_done")
                 else:
                     for img_path in msg.image_paths:
                         try:
                             session.attach_path(img_path)
                         except Exception as exc:
-                            ui.notices.append(f"⚠️ 图片加载失败: {exc}")
+                            ui.notices.append(f"⚠️ {t('connector.image_load_failed', err=exc)}")
                     engine = AgentEngine(session, ui)
                     answer = engine.run_turn(text)
                     parts: list[str] = []
@@ -486,11 +541,11 @@ class ChannelBridge:
                         parts.append("\n".join(ui.notices))
                     if answer:
                         parts.append(answer)
-                    final_text = "\n\n".join(parts).strip() or "（本轮未生成文本回复）"
+                    final_text = "\n\n".join(parts).strip() or t("connector.empty_reply")
             except Exception as exc:
                 err_msg = str(exc) or exc.__class__.__name__
                 append_error_log("connector.handle_message", err_msg, traceback.format_exc())
-                final_text = f"❌ 处理请求失败: {err_msg}"
+                final_text = f"❌ {t('connector.request_failed', err=err_msg)}"
 
         if placeholder_id and self.callbacks.update_text is not None:
             try:
@@ -505,6 +560,11 @@ class ChannelBridge:
         return final_text
 
     def close(self) -> None:
+        with self._pending_lock:
+            pending_waiters = list(self._pending.values())
+            self._pending.clear()
+        for waiter in pending_waiters:
+            waiter.event.set()
         with self._sessions_lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()

@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -39,13 +40,18 @@ def file_lock(
             import msvcrt
 
             with open(lock_path, "a+b") as fh:
-                fh.seek(0, os.SEEK_END)
-                if fh.tell() == 0:
-                    fh.write(b"\0")
-                    fh.flush()
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.02)
                 try:
+                    fh.seek(0, os.SEEK_END)
+                    if fh.tell() == 0:
+                        fh.write(b"\0")
+                        fh.flush()
                     yield
                 finally:
                     try:
@@ -82,12 +88,14 @@ def atomic_write_text(
         suffix=".tmp",
     )
     tmp_path = Path(tmp_name)
+    fd_owned = True
     try:
         if os.name != "nt" and mode is not None:
             try:
                 os.chmod(tmp_path, mode)
             except OSError:
                 pass
+        fd_owned = False
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
             fh.flush()
@@ -100,13 +108,28 @@ def atomic_write_text(
                 os.chmod(tmp_path, mode)
             except OSError:
                 pass
-        os.replace(tmp_path, path)
+        if os.name == "nt":
+            for attempt in range(10):
+                try:
+                    os.replace(tmp_path, path)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.02)
+        else:
+            os.replace(tmp_path, path)
         if os.name != "nt" and mode is not None:
             try:
                 os.chmod(path, mode)
             except OSError:
                 pass
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:

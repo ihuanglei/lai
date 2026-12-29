@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from core.fs import atomic_write_json, file_lock
+from core.logging import append_error_log
 from core.scheduler import SchedulerService
 from core.workspace import PROJECT_ROOT, get_workspace_dir
 
@@ -86,11 +87,15 @@ def _state_file(session: str) -> Path:
     return d / f"pipe_{safe}.json"
 
 
-def _log_file(session: str) -> Path:
+def daemon_log_file(session: str) -> Path:
+    """Return the sanitized daemon log file path for `session`."""
     safe = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in (session or "lai"))
     d = get_workspace_dir() / "logs"
     d.mkdir(parents=True, exist_ok=True)
     return d / f"pipe_{safe}.log"
+
+
+_log_file = daemon_log_file
 
 
 def _services_state_file(session: str) -> Path:
@@ -122,8 +127,6 @@ def _write_desired_services(session: str, services: dict[str, dict[str, Any]]) -
     try:
         atomic_write_json(_services_state_file(session), services)
     except Exception as exc:
-        from core.session import append_error_log
-
         append_error_log("daemon.services_state", f"Failed to write desired services: {exc}")
 
 
@@ -251,14 +254,19 @@ def daemon_rpc(
 
 
 class _LockedPipeProxy:
-    """Thread-safe in-process view of the daemon's single Colab pipe (never closes the shared SSH)."""
-
-    provider: str = "colab"
-    profile_name: str = "colab"
+    """Thread-safe in-process view of the daemon's shared pipe (never closes the underlying tunnel)."""
 
     def __init__(self, pipe: Any, lock: threading.Lock) -> None:
         self._pipe = pipe
         self._lock = lock
+
+    @property
+    def provider(self) -> str:
+        return str(getattr(self._pipe, "provider", "colab"))
+
+    @property
+    def profile_name(self) -> str:
+        return str(getattr(self._pipe, "profile_name", self.provider))
 
     @property
     def remote_model(self) -> str:
@@ -287,14 +295,14 @@ class _LockedPipeProxy:
             return str(self._pipe.display_label(connected=connected))
         return f"Colab ({getattr(self._pipe, 'session', 'lai')})"
 
-    def display_model(self) -> str:
+    def display_model(self, *, connected: bool = False) -> str:
         if hasattr(self._pipe, "display_model"):
-            return str(self._pipe.display_model())
+            return str(self._pipe.display_model(connected=connected))
         return self.remote_model
 
-    def offline_hint(self) -> str:
+    def offline_hint(self, error: str = "") -> str:
         if hasattr(self._pipe, "offline_hint"):
-            return str(self._pipe.offline_hint())
+            return str(self._pipe.offline_hint(error))
         return ""
 
     def usage_summary(self, progress_runner: Any = None) -> str | None:
@@ -315,7 +323,20 @@ class _LockedPipeProxy:
 
     def stream_chat(self, payload: dict[str, Any], progress_runner: Any = None) -> Iterator[dict[str, Any]]:
         with self._lock:
-            yield from self._pipe.stream_chat(payload)
+            gen = self._pipe.stream_chat(payload)
+            finished = False
+            try:
+                for ev in gen:
+                    if ev.get("type") in ("done", "error"):
+                        finished = True
+                    yield ev
+            finally:
+                if not finished:
+                    # Reset the shared pipe if a consumer aborts mid-stream so stale tokens never leak.
+                    try:
+                        self._pipe.close()
+                    except Exception:
+                        pass
 
     def close(self) -> None:
         # Never close the shared SSH pipe when an individual service stops.
@@ -444,14 +465,15 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         restore_services: bool = False,
         connector_plugin: ConnectorPlugin | None = None,
     ) -> None:
-        from core.pipe import PersistentColabPipe
-
         self.session_name = session
         self.remote_dir = remote_dir
         self.token = token or secrets.token_hex(24)
-        self.pipe = pipe if pipe is not None else PersistentColabPipe(session, remote_dir, use_daemon=False)
+        self._pipe: Any | None = pipe
+        self._pipe_init_lock = threading.Lock()
         self.pipe_lock = threading.Lock()
-        self._locked_pipe = _LockedPipeProxy(self.pipe, self.pipe_lock)
+        self._locked_pipe_cache: _LockedPipeProxy | None = (
+            _LockedPipeProxy(pipe, self.pipe_lock) if pipe is not None else None
+        )
         self._connector_plugin = connector_plugin
         self.services_lock = threading.Lock()
         self._log_lock = threading.Lock()
@@ -468,8 +490,9 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.scheduler = SchedulerService(
             session_name=session,
             remote_dir=remote_dir,
-            pipe_provider=lambda: self._locked_pipe,
+            pipe_provider=self._get_locked_pipe,
             sender=self._send_via_connector_plugin,
+            agent_runner=self._run_scheduled_agent_turn,
             log_fn=_sched_log,
         )
         if start_scheduler:
@@ -489,19 +512,92 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             try:
                 self.start_service(svc_name, opts, persist=False)
             except Exception as exc:
-                from core.session import append_error_log
-
                 append_error_log("daemon.restore", f"Failed to restore `{svc_name}`: {exc}")
+
+    @property
+    def pipe(self) -> Any:
+        """Lazily instantiate the underlying Colab SSH pipe only when requested."""
+        if self._pipe is None:
+            with self._pipe_init_lock:
+                if self._pipe is None:
+                    from core.pipe import PersistentColabPipe
+
+                    self._pipe = PersistentColabPipe(
+                        self.session_name, self.remote_dir, use_daemon=False
+                    )
+        return self._pipe
+
+    def _get_locked_pipe(self) -> _LockedPipeProxy:
+        if self._locked_pipe_cache is None:
+            with self._pipe_init_lock:
+                if self._locked_pipe_cache is None:
+                    self._locked_pipe_cache = _LockedPipeProxy(self.pipe, self.pipe_lock)
+        return self._locked_pipe_cache
+
+    def _run_scheduled_agent_turn(self, prompt: str) -> str:
+        """Execute a scheduled `agent` task using the active model backend."""
+        from core.backends import get_active_model_name, resolve_model_target
+        from core.engine import AgentEngine
+        from core.hooks import default_hooks
+        from core.protocols import HeadlessUIAdapter
+        from core.session import ChatSession
+
+        sess = ChatSession(
+            session=self.session_name,
+            remote_dir=self.remote_dir,
+            think=False,
+            persist=False,
+        )
+        try:
+            resolved = resolve_model_target(get_active_model_name())
+            active_spec = resolved[0] if resolved is not None else None
+            if active_spec and active_spec.uses_local_daemon:
+                sess.remote_pipe = self._get_locked_pipe()
+            ui = HeadlessUIAdapter(auto_approve=False)
+            engine = AgentEngine(sess, ui, hooks=default_hooks(interactive=False))
+            return engine.run_turn(prompt)
+        finally:
+            sess.close()
 
     def _active_connector_plugin(self) -> ConnectorPlugin | None:
         return self._connector_plugin or _CONNECTOR_PLUGIN
 
+    def _resolve_default_platform(self, plugin: ConnectorPlugin) -> str:
+        with self.services_lock:
+            for key, svc in self._connector_services.items():
+                if key.startswith("connector:") and svc.is_running():
+                    return key.split(":", 1)[1]
+        for entry in plugin.list_platforms() or []:
+            if isinstance(entry, str) and entry.strip():
+                return entry.strip().lower()
+            if isinstance(entry, dict) and entry.get("platform"):
+                return str(entry["platform"]).strip().lower()
+        raise RuntimeError("No chat connector platform available in lai-daemon.")
+
     def _send_via_connector_plugin(self, platform: str, text: str, target: str) -> dict[str, Any]:
-        """Dispatch outbound messages through the registered connector plugin."""
+        """Dispatch outbound messages via a live running connector if available, else the plugin."""
         plugin = self._active_connector_plugin()
         if plugin is None:
             raise RuntimeError("No chat connector plugin is registered in lai-daemon.")
-        return plugin.send_message(platform=platform, text=text, target=target)
+        resolved_platform = (platform or "").strip().lower() or self._resolve_default_platform(plugin)
+        # Prefer the live in-process connector instance so single-connection WebSocket bots
+        # (e.g. WeCom AI Bot) reuse their open tunnel instead of kicking off the active session.
+        with self.services_lock:
+            svc = self._connector_services.get(f"connector:{resolved_platform}")
+            live_inst = getattr(svc, "_instance", None) if (svc is not None and svc.is_running()) else None
+        if live_inst is not None and hasattr(live_inst, "send_message"):
+            resolved_target = (target or "").strip() or (
+                live_inst.default_target() if hasattr(live_inst, "default_target") else ""
+            )
+            if resolved_target:
+                msg_id = live_inst.send_message(resolved_target, text)
+                return {
+                    "status": "sent",
+                    "platform": resolved_platform,
+                    "target": resolved_target,
+                    "message_id": msg_id,
+                }
+        return plugin.send_message(platform=resolved_platform, text=text, target=target)
 
     def _get_or_create_connector_service(self, platform: str) -> _ManagedConnectorService:
         key = f"connector:{platform}"
@@ -521,9 +617,9 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
                     remote_dir=str(opts.get("remote_dir") or self.remote_dir),
                     think=bool(opts.get("think", True)),
                 )
-                # Provide the in-process locked Colab pipe proxy only when the active model uses the local daemon
+                # Provide the in-process locked pipe proxy lazily only when the active model uses the local daemon
                 if hasattr(conn, "bridge") and hasattr(conn.bridge, "set_local_daemon_pipe_provider"):
-                    conn.bridge.set_local_daemon_pipe_provider(lambda: self._locked_pipe)
+                    conn.bridge.set_local_daemon_pipe_provider(self._get_locked_pipe)
                 return conn
 
             svc = _ManagedConnectorService(key, _factory, log_buf=buf, log_lock=self._log_lock)
@@ -531,12 +627,13 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             return svc
 
     def list_services_status(self) -> list[dict[str, Any]]:
+        p = self._pipe
         items: list[dict[str, Any]] = [
             {
                 "name": "pipe",
-                "running": self.pipe.is_alive(),
-                "model": getattr(self.pipe, "remote_model", ""),
-                "gpu": getattr(self.pipe, "remote_gpu", ""),
+                "running": bool(p is not None and p.is_alive()),
+                "model": getattr(p, "remote_model", "") if p is not None else "",
+                "gpu": getattr(p, "remote_gpu", "") if p is not None else "",
             },
             self.scheduler.status(),
         ]
@@ -574,7 +671,8 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             svc = self._get_or_create_connector_service(platform)
             res = svc.start(opts)
             if persist and res.get("status") in ("started", "already_running"):
-                with self.services_lock:
+                state_path = _services_state_file(self.session_name)
+                with self.services_lock, file_lock(state_path.with_suffix(".lock")):
                     desired = read_desired_services(self.session_name)
                     desired[norm_name] = dict(opts)
                     _write_desired_services(self.session_name, desired)
@@ -586,20 +684,23 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             stopped = self.scheduler.stop()
             return {"status": "stopped" if stopped else "not_running", "name": "scheduler"}
         if name == "pipe":
-            with self.pipe_lock:
-                self.pipe.close()
+            # Close without acquiring `pipe_lock` so stopping a stuck/draining stream never deadlocks.
+            if self._pipe is not None:
+                self._pipe.close()
             return {"status": "stopped", "name": "pipe"}
         if name.startswith("connector:"):
             platform = name.split(":", 1)[1].strip().lower()
             norm_name = f"connector:{platform}"
+            state_path = _services_state_file(self.session_name)
             with self.services_lock:
                 if persist:
-                    desired = read_desired_services(self.session_name)
-                    matched = [k for k in desired if k.lower() == norm_name]
-                    if matched:
-                        for k in matched:
-                            desired.pop(k, None)
-                        _write_desired_services(self.session_name, desired)
+                    with file_lock(state_path.with_suffix(".lock")):
+                        desired = read_desired_services(self.session_name)
+                        matched = [k for k in desired if k.lower() == norm_name]
+                        if matched:
+                            for k in matched:
+                                desired.pop(k, None)
+                            _write_desired_services(self.session_name, desired)
                 svc = self._connector_services.get(norm_name)
             if svc is None:
                 return {"status": "not_running", "name": norm_name}
@@ -620,22 +721,29 @@ class PipeDaemonServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         wfile.flush()
 
     def close_all(self) -> None:
-        # Close the shared Colab SSH pipe first so child `colab ssh` processes exit immediately.
-        try:
-            self.pipe.close()
-        except Exception:
-            pass
-        try:
-            self.scheduler.stop()
-        except Exception:
-            pass
-        with self.services_lock:
-            svcs = list(self._connector_services.values())
-        for svc in svcs:
+        # Close the shared Colab SSH pipe first (if initialized) so child `colab ssh` processes exit immediately.
+        if self._pipe is not None:
             try:
-                svc.stop()
+                self._pipe.close()
             except Exception:
                 pass
+        with self.services_lock:
+            svcs = list(self._connector_services.values())
+
+        stop_targets: list[Any] = [self.scheduler.stop, *(svc.stop for svc in svcs)]
+        threads: list[threading.Thread] = []
+        for fn in stop_targets:
+            def _run(target: Any = fn) -> None:
+                try:
+                    target()
+                except Exception:
+                    pass
+
+            th = threading.Thread(target=_run, daemon=True)
+            th.start()
+            threads.append(th)
+        for th in threads:
+            th.join(timeout=3.5)
         try:
             self.server_close()
         except Exception:
@@ -646,7 +754,12 @@ class _PipeRequestHandler(socketserver.StreamRequestHandler):
     server: PipeDaemonServer  # type: ignore[assignment]
 
     def handle(self) -> None:
-        raw = self.rfile.readline()
+        try:
+            self.connection.settimeout(10.0)
+            raw = self.rfile.readline()
+            self.connection.settimeout(None)
+        except OSError:
+            return
         if not raw:
             return
         try:
@@ -661,13 +774,14 @@ class _PipeRequestHandler(socketserver.StreamRequestHandler):
 
         cmd = str(req.get("cmd", ""))
         if cmd == "ping":
+            p = self.server._pipe
             self.server._send_line(
                 self.wfile,
                 {
                     "type": "pong",
-                    "alive": self.server.pipe.is_alive(),
-                    "model": getattr(self.server.pipe, "remote_model", ""),
-                    "gpu": getattr(self.server.pipe, "remote_gpu", ""),
+                    "alive": bool(p is not None and p.is_alive()),
+                    "model": getattr(p, "remote_model", "") if p is not None else "",
+                    "gpu": getattr(p, "remote_gpu", "") if p is not None else "",
                     "session": self.server.session_name,
                 },
             )
@@ -700,7 +814,10 @@ class _PipeRequestHandler(socketserver.StreamRequestHandler):
 
         if cmd == "svc_logs":
             name = str(req.get("name", ""))
-            lines = int(req.get("lines", 30))
+            try:
+                lines = int(req.get("lines", 30))
+            except (TypeError, ValueError):
+                lines = 30
             self.server._send_line(
                 self.wfile,
                 {"type": "svc_logs", "text": self.server.get_service_logs(name, lines=lines)},
@@ -740,16 +857,23 @@ class _PipeRequestHandler(socketserver.StreamRequestHandler):
                 return
             with self.server.pipe_lock:
                 client_gone = False
+                drain_deadline = 0.0
                 try:
                     for ev in self.server.pipe.stream_chat(payload):
                         if client_gone:
-                            # Keep draining until `done`/`error` so the shared SSH stream
-                            # stays aligned and never leaks stale tokens to the next client.
+                            if time.monotonic() >= drain_deadline:
+                                # Bound abandoned-stream drain so `pipe_lock` is not held forever.
+                                try:
+                                    self.server.pipe.close()
+                                except Exception:
+                                    pass
+                                break
                             continue
                         try:
                             self.server._send_line(self.wfile, ev)
                         except (BrokenPipeError, ConnectionResetError, OSError):
                             client_gone = True
+                            drain_deadline = time.monotonic() + 2.0
                 except Exception as exc:
                     if not client_gone:
                         try:
@@ -759,6 +883,26 @@ class _PipeRequestHandler(socketserver.StreamRequestHandler):
             return
 
         self.server._send_line(self.wfile, {"type": "error", "message": f"Unknown command: {cmd}"})
+
+
+def _terminate_pid(pid: int, *, force: bool = False) -> None:
+    """Terminate a local process cross-platform."""
+    if pid <= 0 or pid == os.getpid():
+        return
+    if os.name == "nt":
+        args = ["taskkill", "/PID", str(pid), "/T"]
+        if force:
+            args.append("/F")
+        try:
+            subprocess.run(args, capture_output=True, timeout=5, check=False)
+        except Exception:
+            pass
+        return
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
 
 
 def ensure_pipe_daemon(
@@ -782,6 +926,7 @@ def ensure_pipe_daemon(
     with _daemon_start_lock(session):
         info = read_daemon_info(session)
         if info and is_pid_alive(int(info.get("pid", 0))):
+            old_pid = int(info.get("pid", 0))
             pong = ping_daemon(info, connect_remote=False, timeout=1.5)
             if pong and pong.get("type") == "pong":
                 if not connect_remote or pong.get("alive"):
@@ -795,6 +940,14 @@ def ensure_pipe_daemon(
                     else f"Pipe daemon timed out connecting to remote after {int(timeout)}s"
                 )
                 raise RuntimeError(err)
+            # Existing daemon PID is alive but unresponsive: terminate it before spawning a replacement.
+            _terminate_pid(old_pid, force=False)
+            term_deadline = time.monotonic() + 2.0
+            while is_pid_alive(old_pid) and time.monotonic() < term_deadline:
+                time.sleep(0.08)
+            if is_pid_alive(old_pid):
+                _terminate_pid(old_pid, force=True)
+                time.sleep(0.1)
 
         # Spawn a detached background pipe daemon process
         _remove_daemon_info(session)
@@ -831,12 +984,14 @@ def ensure_pipe_daemon(
         with open(log_path, "a", encoding="utf-8") as log_fh:
             popen_kwargs["stdout"] = log_fh
             popen_kwargs["stderr"] = log_fh
-            subprocess.Popen(cmd, **popen_kwargs)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
 
-        # Wait up to 4s for the local daemon socket to become ready
-        deadline = time.monotonic() + min(4.0, max(2.0, timeout))
+        # Wait up to 6s for the local daemon socket to become ready
+        deadline = time.monotonic() + min(6.0, max(3.0, timeout))
         started_info: dict[str, Any] | None = None
         while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
             cand = read_daemon_info(session)
             if cand and is_pid_alive(int(cand.get("pid", 0))):
                 pong = ping_daemon(cand, connect_remote=False, timeout=0.8)
@@ -846,6 +1001,9 @@ def ensure_pipe_daemon(
             time.sleep(0.08)
 
         if started_info is None:
+            if proc.poll() is None:
+                _terminate_pid(proc.pid, force=True)
+            _remove_daemon_info(session, expected_pid=proc.pid)
             raise RuntimeError(f"Local pipe daemon failed to start (see {log_path})")
 
         if not connect_remote:
@@ -872,29 +1030,20 @@ def stop_pipe_daemon(session: str) -> bool:
                 sock.recv(256)
         except Exception:
             if pid > 0 and is_pid_alive(pid):
-                try:
-                    os.kill(pid, 15)
-                except OSError:
-                    pass
+                _terminate_pid(pid, force=False)
 
         # Wait for the old daemon (and its child `colab ssh` process) to terminate so
         # an immediate restart does not collide with an already-active Colab SSH session.
         if pid > 0 and pid != os.getpid():
-            deadline = time.monotonic() + 4.0
+            deadline = time.monotonic() + 6.0
             sent_term = False
             while is_pid_alive(pid) and time.monotonic() < deadline:
-                if not sent_term and time.monotonic() > deadline - 1.5:
+                if not sent_term and time.monotonic() > deadline - 2.0:
                     sent_term = True
-                    try:
-                        os.kill(pid, 15)
-                    except OSError:
-                        break
+                    _terminate_pid(pid, force=False)
                 time.sleep(0.08)
             if is_pid_alive(pid):
-                try:
-                    os.kill(pid, 9)
-                except OSError:
-                    pass
+                _terminate_pid(pid, force=True)
                 time.sleep(0.1)
 
         _remove_daemon_info(session, expected_pid=pid if pid > 0 else None)

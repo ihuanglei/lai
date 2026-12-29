@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import datetime
 import os
+import re
 import shutil
 import tempfile
 import unicodedata
@@ -68,12 +69,17 @@ def _display_width(val: Any) -> int:
     return width
 
 
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def _normalize_cell(val: Any) -> Any:
-    if val is None or isinstance(val, (int, float, bool, str)):
+    if val is None or isinstance(val, (int, float, bool)):
         return val
+    if isinstance(val, str):
+        return _ILLEGAL_XML_CHARS_RE.sub("", val)
     if isinstance(val, (datetime.datetime, datetime.date, datetime.time)):
         return val.isoformat(sep=" ") if isinstance(val, datetime.datetime) else val.isoformat()
-    return str(val)
+    return _ILLEGAL_XML_CHARS_RE.sub("", str(val))
 
 
 def _write_csv(target: Path, columns: list[str], rows: list[list[Any]]) -> None:
@@ -193,12 +199,7 @@ def excel_export_sql(
     max_rows: int = 10000,
 ) -> dict[str, Any]:
     """Run a read-only SQL query locally and export directly to `.lai/exports/` (rows never leave localhost)."""
-    try:
-        from skills.db.scripts.db_tools import connect_db, get_db_url, validate_readonly_sql
-    except ImportError as exc:
-        raise RuntimeError(
-            "SQL 导出依赖 `skills/db` 技能，当前未安装该技能；可改用 `excel_export_rows` 直接导出数据行。"
-        ) from exc
+    from core.db import connect_db, get_db_url, validate_readonly_sql
 
     safe_sql = validate_readonly_sql(sql)
     safe_limit = max(1, min(int(max_rows or 10000), 50000))

@@ -137,7 +137,9 @@ class ConnectorsTest(unittest.TestCase):
             result_box["ask"] = ui.ask_user("Proceed?", ["Yes", "No"], allow_custom=False)
 
             # Also verify ExportReadyEvent forwards file via send_file callback
-            f = self.tmp_path / "report.xlsx"
+            from core.workspace import get_workspace_dir
+
+            f = get_workspace_dir() / "report.xlsx"
             f.write_bytes(b"xlsx")
             ui.on_event(ExportReadyEvent(file_path=f, filename="report.xlsx", row_count=12))
 
@@ -296,6 +298,163 @@ class ConnectorsTest(unittest.TestCase):
             )
             self.assertIn("error", res_sec)
             self.assertEqual(len(sent_files), 1)
+
+            # Daemon state JSON inside `.lai/` must also be blocked from outbound upload
+            daemon_state = get_workspace_dir() / "pipe_lai.json"
+            daemon_state.write_text('{"token":"secret"}\n', encoding="utf-8")
+            res_daemon = json.loads(
+                reg.execute("chat_send_file", {"platform": "feishu", "file_path": str(daemon_state)})
+            )
+            self.assertIn("error", res_daemon)
+
+    def test_export_ready_event_enforces_sandbox_and_pending_pop_is_atomic(self) -> None:
+        from connectors.base import (
+            ChannelBridge,
+            ChannelCallbacks,
+            ChannelUIAdapter,
+            IncomingMessage,
+            _PendingInteraction,
+        )
+        from core.events import ExportReadyEvent
+        from core.workspace import get_workspace_dir
+
+        uploaded: list[Path] = []
+        cb = ChannelCallbacks(
+            send_text=lambda cid, txt, rto: "",
+            send_file=lambda cid, fp, cap: uploaded.append(fp),
+        )
+        ui = ChannelUIAdapter(
+            chat_id="oc_1",
+            user_id="ou_owner",
+            callbacks=cb,
+            wait_for_reply=lambda *a: None,
+        )
+
+        outside = self.tmp_path / "escape.xlsx"
+        outside.write_text("x", encoding="utf-8")
+        ui.on_event(ExportReadyEvent(file_path=outside, filename="escape.xlsx"))
+        self.assertEqual(uploaded, [])
+        self.assertEqual(len(ui.notices), 1)
+
+        inside = get_workspace_dir() / "report.xlsx"
+        inside.write_text("ok", encoding="utf-8")
+        ui.on_event(ExportReadyEvent(file_path=inside, filename="report.xlsx"))
+        self.assertEqual(len(uploaded), 1)
+
+        # try_resolve_pending must atomically pop and reject empty user_id when bound to a user
+        bridge = ChannelBridge(callbacks=cb, session_name="test")
+        waiter = _PendingInteraction(user_id="ou_owner")
+        bridge._pending["oc_1"] = waiter
+
+        self.assertFalse(bridge.try_resolve_pending(IncomingMessage("feishu", "oc_1", "", "y")))
+        self.assertTrue(bridge.try_resolve_pending(IncomingMessage("feishu", "oc_1", "ou_owner", "y")))
+        # Second immediate message must NOT overwrite the already-resolved waiter
+        self.assertFalse(bridge.try_resolve_pending(IncomingMessage("feishu", "oc_1", "ou_owner", "follow-up")))
+        self.assertEqual(waiter.reply, "y")
+        bridge.close()
+
+    def test_wecom_provider_discovery_frames_webhook_and_sandbox(self) -> None:
+        from unittest.mock import patch
+
+        from connectors import manager as conn_mgr
+        from connectors.providers.wecom import (
+            WeComConnector,
+            build_respond_stream_frame,
+            build_send_msg_frame,
+            build_subscribe_frame,
+            clean_wecom_text,
+            infer_chat_type,
+            parse_inbound_callback,
+        )
+        from core.workspace import get_workspace_dir
+
+        # Auto-discovered alongside feishu
+        spec = conn_mgr.get_connector_spec("wecom")
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        self.assertEqual(spec.name, "wecom")
+        self.assertEqual(spec.required_module, "websockets")
+
+        # Frame builders & inbound parser
+        self.assertEqual(clean_wecom_text("@LAI机器人  查询今天日程 "), "查询今天日程")
+        self.assertEqual(infer_chat_type("wr_group_1"), 2)
+        self.assertEqual(infer_chat_type("zhangsan"), 1)
+        sub = build_subscribe_frame("bot_1", "sec_1", req_id="r1")
+        self.assertEqual(sub["cmd"], "aibot_subscribe")
+        self.assertEqual(sub["body"]["bot_id"], "bot_1")
+
+        stream_f = build_respond_stream_frame("r1", "wr_1", "s1", "hello", finish=True)
+        self.assertEqual(stream_f["cmd"], "aibot_respond_msg")
+        self.assertTrue(stream_f["body"]["stream"]["finish"])
+
+        send_f = build_send_msg_frame("wr_1", "**hi**", req_id="r2")
+        self.assertEqual(send_f["cmd"], "aibot_send_msg")
+        self.assertEqual(send_f["body"]["chat_type"], 2)
+
+        parsed = parse_inbound_callback(
+            {
+                "cmd": "aibot_msg_callback",
+                "headers": {"req_id": "req_99"},
+                "body": {
+                    "msgid": "m_99",
+                    "chattype": "group",
+                    "chatid": "wr_room",
+                    "from": {"userid": "zhangsan"},
+                    "msgtype": "text",
+                    "text": {"content": "@LAI 查一下考勤"},
+                },
+            }
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        incoming, req_id, chat_type = parsed
+        self.assertEqual(incoming.platform, "wecom")
+        self.assertEqual(incoming.chat_id, "wr_room")
+        self.assertEqual(incoming.user_id, "zhangsan")
+        self.assertEqual(incoming.text, "查一下考勤")
+        self.assertEqual(req_id, "req_99")
+        self.assertEqual(chat_type, 2)
+
+        # Webhook outbound delivery + file sandbox guard
+        conn = WeComConnector(
+            bot_id="bot_1",
+            secret="sec_1",
+            webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo",
+        )
+        self.assertEqual(conn.default_target(), "webhook")
+
+        sent_bodies: list[dict] = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return b'{"errcode": 0, "errmsg": "ok"}'
+
+        def _fake_urlopen(req, timeout=15):
+            sent_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResp()
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            msg_id = conn.send_message("webhook", "### Hello WeCom")
+            self.assertTrue(msg_id.startswith("webhook_"))
+            self.assertEqual(sent_bodies[-1]["markdown"]["content"], "### Hello WeCom")
+
+            # Inside workspace file succeeds; outside workspace is blocked by sandbox
+            ok_file = get_workspace_dir() / "report.md"
+            ok_file.write_text("# ok", encoding="utf-8")
+            conn.send_file("webhook", ok_file, caption="Daily report")
+            self.assertIn("report.md", sent_bodies[-1]["markdown"]["content"])
+
+            outside = self.tmp_path / "secret.txt"
+            outside.write_text("no", encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                conn.send_file("webhook", outside)
+        conn.bridge.close()
 
 
 if __name__ == "__main__":

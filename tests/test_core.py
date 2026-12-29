@@ -1302,6 +1302,181 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(res.reason, "cancelled")
         self.assertEqual(session.messages, before)
 
+    def test_resume_session_blocks_path_traversal_and_malicious_session_id(self) -> None:
+        from core.session import ChatSession, get_sessions_dir
+        from core.workspace import get_workspace_dir
+
+        outside = get_workspace_dir().parent / "escape.json"
+        outside.write_text(json.dumps({"session_id": "x", "messages": [{"role": "user", "content": "hi"}]}), encoding="utf-8")
+
+        sess = ChatSession(session="test", remote_dir="/content/lai", persist=False)
+        self.assertIsNone(sess.resume_session("../../escape"))
+        self.assertIsNone(sess.resume_session(str(outside.with_suffix(""))))
+
+        # Malicious session_id inside a valid session file must be sanitized to the filename stem
+        sdir = get_sessions_dir()
+        valid_file = sdir / "good_session_1.json"
+        valid_file.write_text(
+            json.dumps({"session_id": "../../pwned", "messages": [{"role": "user", "content": "hello"}]}),
+            encoding="utf-8",
+        )
+        restored = sess.resume_session("good_session_1")
+        self.assertIsNotNone(restored)
+        self.assertEqual(sess.session_id, "good_session_1")
+
+    def test_workspace_dir_fallback_on_empty_separators(self) -> None:
+        from core.workspace import get_workspace_dir
+
+        old = os.environ.get("LAI_FILES_ROOT")
+        os.environ["LAI_FILES_ROOT"] = os.pathsep + os.pathsep
+        try:
+            ws = get_workspace_dir()
+            self.assertEqual(ws.name, ".lai")
+        finally:
+            if old is None:
+                os.environ.pop("LAI_FILES_ROOT", None)
+            else:
+                os.environ["LAI_FILES_ROOT"] = old
+
+    def test_empty_response_recovery_hook_keeps_tools_and_forwards_in_turn_reasoning(self) -> None:
+        from core.backends.openai_compat import _convert_messages_to_openai
+        from core.skills import ToolSpec
+
+        empty = self.tmp_path / "empty_skills"
+        empty.mkdir()
+        reg = SkillRegistry(skills_dir=empty)
+        reg._active_tools["ping_db"] = ToolSpec(
+            name="ping_db",
+            description="ping",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda: {"visits": 42},
+            skill_name="test",
+            requires_confirm=False,
+        )
+
+        seen_payloads: list[dict] = []
+
+        class ThinkingOnlyThenToolPipe:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def connect(self, progress_runner=None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def stream_chat(self, payload, progress_runner=None):
+                self.calls += 1
+                seen_payloads.append(dict(payload))
+                if self.calls == 1:
+                    # Thinking-only response with empty content and no tool_calls
+                    yield {"type": "thinking", "text": "Need to call ping_db"}
+                    yield {"type": "done"}
+                elif self.calls == 2:
+                    # Retry via EmptyResponseRecoveryHook MUST keep active tools
+                    assert payload.get("tools"), "Retry must keep active tools"
+                    assert payload.get("think") is False
+                    yield {"type": "thinking", "text": "Calling ping_db now"}
+                    yield {
+                        "type": "tool_calls",
+                        "calls": [{"function": {"name": "ping_db", "arguments": {}}}],
+                    }
+                    yield {"type": "done"}
+                else:
+                    yield {"type": "content", "text": "Total visits: 42"}
+                    yield {"type": "done"}
+
+        session = ChatSession(session="t", remote_dir="/tmp", registry=reg, persist=False)
+        session.remote_pipe = ThinkingOnlyThenToolPipe()  # type: ignore[assignment]
+        ui = HeadlessUIAdapter()
+        engine = AgentEngine(session, ui)
+
+        ans = engine.run_turn("how many visits?")
+        self.assertEqual(ans, "Total visits: 42")
+        self.assertEqual(len(seen_payloads), 3)
+
+        # In-turn assistant(tool_calls) carries reasoning_content; older turns strip it
+        oai_in_turn = _convert_messages_to_openai(
+            [
+                {"role": "user", "content": "q1"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning": "old turn thought",
+                    "tool_calls": [{"id": "c1", "function": {"name": "ping_db", "arguments": {}}}],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "user", "content": "q2"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning": "current turn thought",
+                    "tool_calls": [{"id": "c2", "function": {"name": "ping_db", "arguments": {}}}],
+                },
+                {"role": "tool", "tool_call_id": "c2", "content": "{}"},
+            ]
+        )
+        self.assertNotIn("reasoning_content", oai_in_turn[1])
+        self.assertEqual(oai_in_turn[5].get("reasoning_content"), "current turn thought")
+
+    def test_daemon_pipe_midstream_eof_raises_and_dangling_tool_closes(self) -> None:
+        from unittest.mock import patch
+
+        from core.pipe import PersistentColabPipe
+
+        # 1. Daemon mode mid-stream EOF (got thinking chunk, then EOF without done/error) MUST raise
+        class _FakeRFile:
+            def __init__(self, lines: list[str]) -> None:
+                self._lines = lines
+
+            def __enter__(self):
+                return iter(self._lines)
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeSock:
+            def __init__(self, lines: list[str]) -> None:
+                self._lines = lines
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def settimeout(self, t) -> None:
+                pass
+
+            def sendall(self, data: bytes) -> None:
+                pass
+
+            def makefile(self, *args, **kwargs):
+                return _FakeRFile(self._lines)
+
+        pipe = PersistentColabPipe(session="test", use_daemon=True)
+        pipe._daemon_info = {"pid": os.getpid(), "port": 1, "token": "tok"}
+        with patch("socket.create_connection", return_value=_FakeSock(['{"type":"thinking","text":"partial"}\n'])):
+            gen = pipe._daemon_request_lines("chat", payload={"messages": []})
+            first = next(gen)
+            self.assertEqual(first["text"], "partial")
+            with self.assertRaises(RuntimeError):
+                next(gen)
+
+        # 2. _prepare_user_turn closes dangling role=tool before appending the next user message
+        empty = self.tmp_path / "empty_dangling"
+        empty.mkdir()
+        sess = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty), persist=False)
+        sess.messages.append({"role": "user", "content": "q1"})
+        sess.messages.append({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "x", "arguments": {}}}]})
+        sess.messages.append({"role": "tool", "tool_name": "x", "content": "{}"})
+        eng = AgentEngine(sess, HeadlessUIAdapter(), hooks=[])
+        eng._prepare_user_turn("q2")
+        self.assertEqual(sess.messages[-2]["role"], "assistant")
+        self.assertEqual(sess.messages[-1]["role"], "user")
+
 
 if __name__ == "__main__":
     unittest.main()

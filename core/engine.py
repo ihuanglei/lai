@@ -18,18 +18,22 @@ from core.events import (
 )
 from core.hooks import (
     LoopHook,
+    RetryDirective,
+    StepResponse,
     ToolCallContext,
     TurnContext,
     default_hooks,
 )
 from core.i18n import t
+from core.logging import append_error_log
 from core.protocols import UIAdapter
-from core.session import ChatSession, append_error_log
+from core.session import ChatSession
 
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 TOOL_CALL_TAG_RE = re.compile(r"<tool_call>.*?</tool_call>\s*", re.DOTALL)
 DEFAULT_MAX_PARALLEL_TOOLS = 4
 MAX_REQUEST_RETRIES = 2
+MAX_RESPONSE_RETRIES = 1
 
 
 class AgentEngine:
@@ -74,15 +78,12 @@ class AgentEngine:
         *,
         think_override: bool | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool, str]:
-        """Execute a single remote LLM stream call.
-
-        Returns `(reply, thought, calls, ok, err_msg, interrupted, tb_text)`.
-        """
+    ) -> StepResponse:
+        """Execute a single remote LLM stream call and return a normalized `StepResponse`."""
         if cancel_event is not None and cancel_event.is_set():
             msg = t("engine.interrupted")
             self.ui.on_event(WarningEvent(msg))
-            return "", "", [], False, msg, True, ""
+            return StepResponse(ok=False, error=msg, interrupted=True)
 
         pipe = self.session.get_pipe()
         payload: dict[str, Any] = {
@@ -100,11 +101,13 @@ class AgentEngine:
             if cancel_event is not None and cancel_event.is_set():
                 msg = t("engine.interrupted")
                 self.ui.on_event(WarningEvent(msg))
-                return "", "", [], False, msg, True, ""
+                return StepResponse(ok=False, error=msg, interrupted=True)
             events = pipe.stream_chat(payload, progress_runner=self.ui.run_with_progress)
             stream_errors: list[str] = []
 
             def _observe_stream():
+                if cancel_event is not None and cancel_event.is_set():
+                    return
                 for ev in events:
                     if cancel_event is not None and cancel_event.is_set():
                         return
@@ -123,21 +126,29 @@ class AgentEngine:
             if cancel_event is not None and cancel_event.is_set():
                 msg = t("engine.interrupted")
                 self.ui.on_event(WarningEvent(msg))
-                return reply, thought, [], False, msg, True, ""
+                return StepResponse(reply=reply, thought=thought, ok=False, error=msg, interrupted=True)
             err_detail = "" if ok else (stream_errors[-1] if stream_errors else t("stream.remote_error"))
-            return reply, thought, calls, ok, err_detail, False, ""
+            clean_reply = THINK_BLOCK_RE.sub("", reply).strip()
+            return StepResponse(
+                reply=reply,
+                clean_reply=clean_reply,
+                thought=thought,
+                tool_calls=calls,
+                ok=ok,
+                error=err_detail,
+            )
         except KeyboardInterrupt:
             pipe.close()
             msg = t("engine.interrupted")
             self.ui.on_event(WarningEvent(msg))
-            return "", "", [], False, msg, True, ""
+            return StepResponse(ok=False, error=msg, interrupted=True)
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
                 msg = t("engine.interrupted")
                 self.ui.on_event(WarningEvent(msg))
-                return "", "", [], False, msg, True, ""
+                return StepResponse(ok=False, error=msg, interrupted=True)
             err_msg = str(exc) or exc.__class__.__name__
-            return "", "", [], False, err_msg, False, traceback.format_exc()
+            return StepResponse(ok=False, error=err_msg, traceback=traceback.format_exc())
 
     def _call_remote_with_recovery(
         self,
@@ -145,34 +156,70 @@ class AgentEngine:
         tools: list[dict[str, Any]] | None,
         *,
         think_override: bool | None = None,
-    ) -> tuple[str, str, list[dict[str, Any]], bool, str]:
+    ) -> StepResponse:
         """Call remote LLM and allow hooks (`on_request_error`) to recover and retry."""
         for attempt in range(MAX_REQUEST_RETRIES + 1):
-            reply, thought, calls, ok, err_msg, interrupted, tb_text = self._call_remote_once(
+            resp = self._call_remote_once(
                 tools,
                 think_override=think_override,
                 cancel_event=ctx.cancel_event,
             )
-            if ok:
-                return reply, thought, calls, True, ""
-            if interrupted:
+            if resp.ok:
+                return resp
+            if resp.interrupted:
                 ctx.aborted = True
-                return "", "", [], False, err_msg
+                return resp
 
             recovered = False
             if attempt < MAX_REQUEST_RETRIES:
                 for hook in self.hooks:
-                    if hook.on_request_error(ctx, err_msg, attempt):
+                    if hook.on_request_error(ctx, resp.error, attempt):
                         recovered = True
                         break
             if recovered:
                 continue
 
-            append_error_log("remote_call", err_msg, tb_text)
-            self.ui.on_event(ErrorEvent(err_msg))
-            return "", "", [], False, err_msg
+            append_error_log("remote_call", resp.error, resp.traceback)
+            self.ui.on_event(ErrorEvent(resp.error))
+            return resp
 
-        return "", "", [], False, t("stream.remote_error")
+        return StepResponse(ok=False, error=t("stream.remote_error"))
+
+    def _call_model_with_hooks(
+        self,
+        ctx: TurnContext,
+        tools: list[dict[str, Any]] | None,
+    ) -> StepResponse:
+        """Invoke the model and allow `LoopHook.on_model_response` to request a bounded retry."""
+        eff_tools = tools
+        think_override: bool | None = None
+        last_resp = StepResponse(ok=False, error=t("stream.remote_error"))
+
+        for attempt in range(MAX_RESPONSE_RETRIES + 1):
+            resp = self._call_remote_with_recovery(
+                ctx,
+                eff_tools,
+                think_override=think_override,
+            )
+            if resp.thought.strip():
+                self.session.thinking_history.append(resp.thought.strip())
+                ctx.thoughts.append(resp.thought.strip())
+            last_resp = resp
+            if not resp.ok or attempt >= MAX_RESPONSE_RETRIES:
+                return resp
+
+            directive: RetryDirective | None = None
+            for hook in self.hooks:
+                directive = hook.on_model_response(ctx, resp, attempt)
+                if directive is not None:
+                    break
+            if directive is None:
+                return resp
+
+            think_override = directive.think_override
+            eff_tools = tools if directive.keep_tools else None
+
+        return last_resp
 
     def _prepare_user_turn(self, user_input: str) -> TurnContext:
         """Prepare attachments, append the user message, and build TurnContext."""
@@ -181,10 +228,12 @@ class AgentEngine:
         if attachments:
             self.ui.on_event(AttachmentsChangedEvent(count=0))
 
-        # Prune raw base64 images from older user turns so they are not re-uploaded every turn
+        # Prune raw base64 images and previous-turn reasoning from older turns
         for prev in self.session.messages:
             if prev.get("role") == "user" and prev.get("images"):
                 prev.pop("images", None)
+            elif prev.get("role") == "assistant" and prev.get("reasoning"):
+                prev.pop("reasoning", None)
 
         image_atts = [a for a in attachments if a.kind == "image"]
         file_atts = [a for a in attachments if a.kind == "file"]
@@ -203,6 +252,12 @@ class AgentEngine:
             prompt_text = t("attach.default_file_prompt")
         if prompt_text:
             content_parts.append(prompt_text)
+
+        # Close any dangling tool-result sequence left by a previously cancelled/interrupted turn
+        if self.session.messages and self.session.messages[-1].get("role") == "tool":
+            self.session.messages.append(
+                {"role": "assistant", "content": "(previous turn interrupted)"}
+            )
 
         user_msg: dict[str, Any] = {"role": "user", "content": "\n\n".join(content_parts)}
         if image_atts:
@@ -265,51 +320,29 @@ class AgentEngine:
             hook.on_pre_step(ctx)
 
         current_tools = self.session.registry.ollama_tools()
-        reply, thought_text, tool_calls, ok, err_msg = self._call_remote_with_recovery(
-            ctx,
-            current_tools or None,
-        )
-        if not ok:
-            ctx.last_error = err_msg
+        resp = self._call_model_with_hooks(ctx, current_tools or None)
+        if not resp.ok:
+            ctx.last_error = resp.error
             return False
 
         ctx.turn_ok = True
-        clean_reply = THINK_BLOCK_RE.sub("", reply).strip()
-        if thought_text.strip():
-            self.session.thinking_history.append(thought_text.strip())
-            ctx.thoughts.append(thought_text.strip())
-
-        # Natural termination: finish once the model emits no tool calls
-        if not tool_calls:
+        if not resp.tool_calls:
+            clean_reply = TOOL_CALL_TAG_RE.sub("", resp.clean_reply).strip()
             if clean_reply:
                 self.session.messages.append({"role": "assistant", "content": clean_reply})
                 ctx.final_answer = clean_reply
-            elif thought_text.strip():
-                # Some thinking models omit </think> after long tool loops and leave content empty.
-                # Run one fast think=False finalization so the user gets a real reply and
-                # session.messages never stays dangling on a tool message.
-                reply2, _, _, ok2, err2 = self._call_remote_with_recovery(
-                    ctx,
-                    tools=None,
-                    think_override=False,
-                )
-                if ok2:
-                    clean2 = TOOL_CALL_TAG_RE.sub("", THINK_BLOCK_RE.sub("", reply2)).strip()
-                    if clean2:
-                        self.session.messages.append({"role": "assistant", "content": clean2})
-                        ctx.final_answer = clean2
-                elif err2:
-                    ctx.last_error = err2
             return False
 
-        self.session.messages.append(
-            {
-                "role": "assistant",
-                "content": clean_reply,
-                "tool_calls": tool_calls,
-            }
-        )
-        aborted = self._execute_tool_batch(ctx, tool_calls)
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": resp.clean_reply,
+            "tool_calls": resp.tool_calls,
+        }
+        if resp.thought.strip():
+            assistant_msg["reasoning"] = resp.thought.strip()
+        self.session.messages.append(assistant_msg)
+
+        aborted = self._execute_tool_batch(ctx, resp.tool_calls)
         if aborted:
             ctx.aborted = True
             return False
@@ -339,17 +372,17 @@ class AgentEngine:
         }
         self.session.messages.append(wrapup_msg)
         try:
-            reply, thought_text, _, ok, err_msg = self._call_remote_with_recovery(ctx, tools=None)
+            resp = self._call_remote_with_recovery(ctx, tools=None)
         finally:
             if self.session.messages and self.session.messages[-1] is wrapup_msg:
                 self.session.messages.pop()
-        if not ok and err_msg:
-            ctx.last_error = err_msg
-        if ok:
-            clean_reply = TOOL_CALL_TAG_RE.sub("", THINK_BLOCK_RE.sub("", reply)).strip()
-            if thought_text.strip():
-                self.session.thinking_history.append(thought_text.strip())
-                ctx.thoughts.append(thought_text.strip())
+        if not resp.ok and resp.error:
+            ctx.last_error = resp.error
+        if resp.ok:
+            clean_reply = TOOL_CALL_TAG_RE.sub("", resp.clean_reply).strip()
+            if resp.thought.strip():
+                self.session.thinking_history.append(resp.thought.strip())
+                ctx.thoughts.append(resp.thought.strip())
             if clean_reply:
                 self.session.messages.append({"role": "assistant", "content": clean_reply})
                 ctx.final_answer = clean_reply

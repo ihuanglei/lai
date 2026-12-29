@@ -30,6 +30,13 @@ from core.backends import (
 )
 from core.fs import atomic_write_json, atomic_write_text, file_lock
 from core.i18n import t
+from core.logging import (
+    append_daily_log,
+    append_error_log,
+    get_daily_log_file,
+    get_error_log_file,
+    get_logs_dir,
+)
 from core.skills import SkillRegistry
 from core.workspace import get_workspace_dir
 
@@ -37,6 +44,11 @@ MAX_MEMORY_CHARS = 6000
 MAX_PROFILE_CHARS = 8000
 WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _is_valid_session_id(value: str) -> bool:
+    return bool(_SAFE_SESSION_ID_RE.fullmatch(value))
 
 DEFAULT_LAI_MD = """---
 name: LAI
@@ -99,12 +111,6 @@ def get_today_info() -> tuple[str, str]:
     return date_str, f"{date_str}（{weekday}，本地时区 {tz_fmt}）"
 
 
-def get_logs_dir() -> Path:
-    d = get_workspace_dir() / "logs"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
 def get_sessions_dir() -> Path:
     d = get_workspace_dir() / "sessions"
     d.mkdir(parents=True, exist_ok=True)
@@ -140,72 +146,6 @@ def list_saved_sessions(limit: int = 10) -> list[dict[str, Any]]:
             continue
     items.sort(key=lambda it: it["updated_at"], reverse=True)
     return items[: max(1, limit)]
-
-
-def get_daily_log_file(date_str: str | None = None) -> Path:
-    day = date_str or datetime.datetime.now().strftime("%Y-%m-%d")
-    return get_logs_dir() / f"{day}.md"
-
-
-def get_error_log_file() -> Path:
-    return get_logs_dir() / "errors.log"
-
-
-def append_error_log(context: str, error: str, tb: str = "") -> Path:
-    """Append a timestamped error entry (with optional traceback) to `.lai/logs/errors.log`."""
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    err_path = get_error_log_file()
-    lines = [f"[{now_str}] ({context}) {error.strip()}"]
-    if tb.strip():
-        lines.append(tb.rstrip())
-    lines.append("-" * 60)
-    with open(err_path, "a", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    return err_path
-
-
-def append_daily_log(
-    user_text: str,
-    reply_text: str,
-    elapsed: float,
-    thought_text: str = "",
-    tool_events: list[str] | None = None,
-    assistant_name: str = "LAI",
-    error_text: str = "",
-) -> Path:
-    """Append a completed or failed turn to the daily log file `.lai/logs/YYYY-MM-DD.md`."""
-    today = datetime.datetime.now().strftime("%Y-%m-%d")
-    now_time = datetime.datetime.now().strftime("%H:%M:%S")
-    log_path = get_daily_log_file(today)
-
-    is_new = not log_path.is_file() or log_path.stat().st_size == 0
-    parts: list[str] = []
-    if is_new:
-        parts.append(f"{t('log.title', date=today)}\n")
-
-    parts.append(f"\n## {now_time}\n")
-    parts.append(f"{t('log.user')}\n\n{user_text.strip()}\n")
-
-    if tool_events:
-        parts.append(f"\n{t('log.tools')}\n")
-        for ev in tool_events:
-            parts.append(f"- {ev}\n")
-
-    if thought_text.strip():
-        parts.append(
-            f"\n<details>\n<summary>{t('log.thinking_summary', chars=len(thought_text.strip()))}</summary>\n\n"
-            f"{thought_text.strip()}\n\n</details>\n"
-        )
-
-    if error_text.strip():
-        parts.append(f"\n{t('log.error')}\n\n```\n{error_text.strip()}\n```\n")
-    else:
-        parts.append(f"\n{t('log.assistant', name=assistant_name, elapsed=elapsed)}\n\n{reply_text.strip()}\n")
-    parts.append("\n---\n")
-
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write("".join(parts))
-    return log_path
 
 
 def get_lai_file() -> Path:
@@ -415,7 +355,7 @@ class ChatSession:
         When `connect_runner` is provided, verifies connectivity on the new backend before
         persisting the selection or closing the previous backend.
         """
-        raw = (profile_name or "").strip().lower()
+        raw = (profile_name or "").strip()
         resolved = resolve_model_target(raw)
         if resolved is None:
             raise ValueError(f"Unknown model `{raw}`.")
@@ -595,6 +535,9 @@ class ChatSession:
             "chars": sum(len(str(m.get("content", ""))) for m in body),
             "messages": body,
         }
+        if not _is_valid_session_id(self.session_id):
+            self.session_id = _new_session_id()
+            payload["session_id"] = self.session_id
         target = sdir / f"{self.session_id}.json"
         atomic_write_json(target, payload)
 
@@ -602,9 +545,15 @@ class ChatSession:
         atomic_write_json(latest, {"session_id": self.session_id, "updated_at": now_iso})
 
         # Prune oldest session files beyond max_keep
+        def _safe_mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
         all_files = sorted(
             (p for p in sdir.glob("*.json") if p.name != "latest.json"),
-            key=lambda p: p.stat().st_mtime,
+            key=_safe_mtime,
             reverse=True,
         )
         for old_file in all_files[max_keep:]:
@@ -631,7 +580,12 @@ class ChatSession:
                     return None
                 target_id = saved[0]["session_id"]
 
-        target_path = sdir / f"{target_id}.json"
+        if not _is_valid_session_id(target_id):
+            return None
+
+        target_path = (sdir / f"{target_id}.json").resolve()
+        if not target_path.is_relative_to(sdir.resolve()):
+            return None
         if not target_path.is_file():
             return None
         try:
@@ -643,12 +597,15 @@ class ChatSession:
         if not isinstance(saved_msgs, list) or not saved_msgs:
             return None
 
+        loaded_sid = str(data.get("session_id") or target_id).strip()
+        safe_sid = loaded_sid if _is_valid_session_id(loaded_sid) else target_id
+
         self.registry.reset_active()
         self.refresh_system_prompt(reset_messages=True)
         self.pending_attachments.clear()
         self.thinking_history.clear()
         self.messages.extend(m for m in saved_msgs if isinstance(m, dict) and m.get("role"))
-        self.session_id = str(data.get("session_id") or target_id)
+        self.session_id = safe_sid
         return {
             "session_id": self.session_id,
             "title": str(data.get("title") or "(conversation)"),

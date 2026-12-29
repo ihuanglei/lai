@@ -14,14 +14,22 @@ from core.workspace import PROJECT_ROOT
 
 
 def _run_git(args: list[str], repo_dir: Path = PROJECT_ROOT, timeout: int = 30) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(repo_dir),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return subprocess.CompletedProcess(
+            args=["git", *args],
+            returncode=124,
+            stdout="",
+            stderr=str(exc) or exc.__class__.__name__,
+        )
 
 
 def get_repo_info(repo_dir: Path = PROJECT_ROOT) -> dict[str, Any]:
@@ -138,18 +146,21 @@ def apply_update(repo_dir: Path = PROJECT_ROOT) -> dict[str, Any]:
             pip_bin = repo_dir / ".venv" / "Scripts" / "pip.exe"
         req_file = repo_dir / "requirements.txt"
         if pip_bin.is_file() and req_file.is_file():
-            proc = subprocess.run(
-                [str(pip_bin), "install", "-q", "-r", str(req_file)],
-                cwd=str(repo_dir),
-                capture_output=True,
-                text=True,
-                timeout=180,
-                check=False,
-            )
-            if proc.returncode == 0:
-                deps_updated = True
-            else:
-                deps_error = (proc.stderr or proc.stdout).strip()
+            try:
+                proc = subprocess.run(
+                    [str(pip_bin), "install", "-q", "-r", str(req_file)],
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    deps_updated = True
+                else:
+                    deps_error = (proc.stderr or proc.stdout).strip()
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                deps_error = str(exc) or exc.__class__.__name__
 
     return {
         **check,

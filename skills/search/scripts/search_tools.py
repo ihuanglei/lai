@@ -191,7 +191,7 @@ def _search_tavily(query: str, max_results: int, api_key: str) -> list[dict[str,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        data = json.loads(resp.read(MAX_FETCH_BYTES).decode("utf-8", errors="replace"))
     return [
         {
             "title": str(item.get("title") or "").strip(),
@@ -214,7 +214,7 @@ def _search_brave(query: str, max_results: int, api_key: str) -> list[dict[str, 
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        data = json.loads(resp.read(MAX_FETCH_BYTES).decode("utf-8", errors="replace"))
     web_items = (data.get("web") or {}).get("results") or []
     return [
         {
@@ -369,22 +369,30 @@ def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
     brave_key = os.getenv("BRAVE_API_KEY", "").strip()
 
-    if tavily_key:
-        return {
-            "engine": "tavily",
-            "query": clean_q,
-            "results": (res := _search_tavily(clean_q, limit, tavily_key)),
-            "count": len(res),
-        }
-    if brave_key:
-        return {
-            "engine": "brave",
-            "query": clean_q,
-            "results": (res := _search_brave(clean_q, limit, brave_key)),
-            "count": len(res),
-        }
-
     errors: list[str] = []
+    if tavily_key:
+        try:
+            res = _search_tavily(clean_q, limit, tavily_key)
+            return {
+                "engine": "tavily",
+                "query": clean_q,
+                "results": res,
+                "count": len(res),
+            }
+        except Exception as exc:
+            errors.append(f"tavily: {exc}")
+    if brave_key:
+        try:
+            res = _search_brave(clean_q, limit, brave_key)
+            return {
+                "engine": "brave",
+                "query": clean_q,
+                "results": res,
+                "count": len(res),
+            }
+        except Exception as exc:
+            errors.append(f"brave: {exc}")
+
     for engine_name, fn in (
         ("bing_rss", _search_bing_rss),
         ("bing", _search_bing),

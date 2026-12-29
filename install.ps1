@@ -34,7 +34,10 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
 $pyCmd = $null
 foreach ($candidate in @("python", "python3", "py")) {
     if (Get-Command $candidate -ErrorAction SilentlyContinue) {
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         $verOk = & $candidate -c "import sys; print(int(sys.version_info >= (3, 10)))" 2>$null
+        $ErrorActionPreference = $prevPref
         if ($verOk -eq "1") {
             $pyCmd = $candidate
             break
@@ -65,6 +68,8 @@ if (Test-Path $gitDir) {
     & git clone --branch $Branch $RepoUrl $InstallDir
     if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit code $LASTEXITCODE" }
 }
+
+$InstallDir = (Resolve-Path $InstallDir).Path
 
 # 3. Create .venv and install Python dependencies
 $venvDir = Join-Path $InstallDir ".venv"
@@ -100,7 +105,10 @@ if ($pathParts -notcontains $BinDir) {
 
 $prevPyPath = $env:PYTHONPATH
 $env:PYTHONPATH = $InstallDir
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 $version = (& $venvPy -c "from core import get_version; print(get_version())" 2>$null | Out-String).Trim()
+$ErrorActionPreference = $prevPref
 $env:PYTHONPATH = $prevPyPath
 if (-not $version) {
     $verFile = Join-Path $InstallDir "VERSION"

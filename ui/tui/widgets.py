@@ -14,7 +14,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.events import Key, Paste
 from textual.message import Message
-from textual.widgets import Button, Static, TextArea
+from textual.widgets import Button, Markdown, Static, TextArea
 
 from core.attachments import extract_local_paths_from_paste
 from core.i18n import t
@@ -38,6 +38,38 @@ def render_panel_body(body: str) -> Text:
     if pos < len(body):
         out.append(body[pos:])
     return out
+
+
+def build_panel_body(body: str, *, markdown: bool = False, markup: bool = False) -> Markdown | Static:
+    """Build the body widget for either a panel card or the transient drawer."""
+    if markdown:
+        return Markdown(body)
+    if markup:
+        return Static(body, markup=True)
+    return Static(render_panel_body(body))
+
+
+def build_assistant_turn(
+    speaker: str,
+    content: str = "",
+    *,
+    raw_mode: bool = False,
+) -> tuple[Vertical, Markdown | Static]:
+    """Build a standard assistant response container and its answer widget."""
+    header_txt = Text()
+    header_txt.append("● ", style="bold green")
+    header_txt.append(speaker, style="bold white")
+    answer_widget: Markdown | Static = (
+        Static(content, classes="assistant-raw", markup=False)
+        if raw_mode
+        else Markdown(content, classes="assistant-md")
+    )
+    container = Vertical(
+        Static(header_txt, classes="assistant-header"),
+        answer_widget,
+        classes="assistant-turn",
+    )
+    return container, answer_widget
 
 
 def format_tool_payload(
@@ -77,6 +109,17 @@ def load_input_history() -> tuple[Path, list[str]]:
     if hist_path.is_file():
         try:
             for line in hist_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                raw = line.strip()
+                if not raw:
+                    continue
+                if raw.startswith('"'):
+                    try:
+                        decoded = json.loads(raw)
+                        if isinstance(decoded, str) and decoded.strip():
+                            items.append(decoded)
+                        continue
+                    except json.JSONDecodeError:
+                        pass
                 stripped = line.lstrip("+").strip()
                 if stripped and not stripped.startswith("#"):
                     items.append(stripped)
@@ -86,10 +129,10 @@ def load_input_history() -> tuple[Path, list[str]]:
 
 
 def append_input_history(hist_path: Path, text: str) -> None:
-    """Append a single submitted prompt line to `.lai/.input_history`."""
+    """Append a single submitted prompt (including multiline) to `.lai/.input_history`."""
     try:
         with open(hist_path, "a", encoding="utf-8") as f:
-            f.write(f"+{text}\n")
+            f.write(json.dumps(text, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -178,17 +221,22 @@ class ExportCardWidget(Vertical):
             yield Button(t("tui.btn.downloads"), id="exp-dl", variant="default")
             yield Button(t("tui.btn.finder"), id="exp-finder", variant="default")
 
+    _ACTION_HANDLERS = {
+        "exp-open": lambda path: (open_local_file(path), t("cmd.open.opened", name=path.name)),
+        "exp-dl": lambda path: (
+            (dest := copy_to_downloads(path)),
+            t("cmd.open.saved_dl", name=dest.name),
+        ),
+        "exp-finder": lambda path: (reveal_local_file(path), t("cmd.open.revealed", name=path.name)),
+    }
+
     @on(Button.Pressed)
     def _on_action(self, event: Button.Pressed) -> None:
+        handler = self._ACTION_HANDLERS.get(event.button.id or "")
+        if handler is None:
+            return
         try:
-            if event.button.id == "exp-open":
-                open_local_file(self._file_path)
-                self.app.notify(t("cmd.open.opened", name=self._file_path.name))
-            elif event.button.id == "exp-dl":
-                dest = copy_to_downloads(self._file_path)
-                self.app.notify(t("cmd.open.saved_dl", name=dest.name))
-            elif event.button.id == "exp-finder":
-                reveal_local_file(self._file_path)
-                self.app.notify(t("cmd.open.revealed", name=self._file_path.name))
+            _, notice = handler(self._file_path)
+            self.app.notify(notice)
         except Exception as exc:
             self.app.notify(str(exc) or exc.__class__.__name__, severity="error")

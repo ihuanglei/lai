@@ -286,11 +286,17 @@ def run_stdio_server(base_url: str, default_model: str = "") -> None:
         try:
             with urllib.request.urlopen(http_req, timeout=600) as resp:
                 collected_calls: list[dict] = []
+                saw_done = False
+                saw_error = False
                 for resp_raw in resp:
                     resp_line = resp_raw.decode("utf-8", errors="replace").strip()
                     if not resp_line:
                         continue
                     event = json.loads(resp_line)
+                    if event.get("error"):
+                        saw_error = True
+                        _emit_ndjson({"type": "error", "message": str(event["error"])})
+                        break
                     msg = event.get("message", {})
                     thinking = msg.get("thinking")
                     if thinking:
@@ -301,7 +307,13 @@ def run_stdio_server(base_url: str, default_model: str = "") -> None:
                     if msg.get("tool_calls"):
                         collected_calls.extend(msg["tool_calls"])
                     if event.get("done"):
+                        saw_done = True
                         break
+                if saw_error:
+                    continue
+                if not saw_done:
+                    _emit_ndjson({"type": "error", "message": "Ollama stream ended unexpectedly before completion"})
+                    continue
                 if collected_calls:
                     _emit_ndjson({"type": "tool_calls", "calls": collected_calls})
                 _emit_ndjson({"type": "done"})

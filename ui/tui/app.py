@@ -17,33 +17,41 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import AppFocus, Click, Key
-from textual.timer import Timer
 from textual.widgets import Button, Collapsible, Input, Markdown, OptionList, Rule, Static, TextArea
 from textual.widgets._collapsible import CollapsibleTitle
-from textual.widgets.option_list import Option
 
 import config
-import connectors.commands  # noqa: F401 - register optional /connect command in TUI
+from connectors.commands import register_connector_commands
 from core import __version__
 from core.attachments import read_clipboard_text
 from core.commands import commands
 from core.compact import SUMMARY_MARKER, context_budget_chars
 from core.engine import AgentEngine
 from core.i18n import set_lang, t
-from core.session import ChatSession, append_daily_log, append_error_log
+from core.logging import append_daily_log, append_error_log
+from core.session import ChatSession
 from core.updater import check_for_updates
 from ui.tui.adapter import TextualUIAdapter
+from ui.tui.controllers import (
+    CONN_BADGE_SPECS,
+    ComposerController,
+    ConnState,
+    SpinnerController,
+    format_conn_badge,
+    resolve_conn_state,
+    resolve_gauge_style,
+)
 from ui.tui.modals import ConfirmExitModal
 from ui.tui.widgets import (
     ChatComposer,
     ExportCardWidget,
-    append_input_history,
+    build_assistant_turn,
+    build_panel_body,
     format_tool_payload,
-    load_input_history,
-    render_panel_body,
 )
 
-_SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+register_connector_commands(commands)
+
 _HERO_MASCOT = "\n".join(
     [
         "[#7aa2f7]     ▄▀████▄[/]",
@@ -52,6 +60,11 @@ _HERO_MASCOT = "\n".join(
         "[#7aa2f7] ▀█▀ ▀█     [/]",
     ]
 )
+
+_CLIPBOARD_NOTICES: dict[str, tuple[Any, str]] = {
+    "empty": (lambda: t("attach.clipboard_empty"), "information"),
+    "unsupported": (lambda: t("attach.clipboard_unsupported"), "warning"),
+}
 
 
 def _compact_cwd() -> str:
@@ -91,26 +104,28 @@ class LaiTuiApp(App[None]):
         self._auto_connect = auto_connect
         self._continue_session = continue_session
         self._check_updates = check_updates
-        self._conn_state: str = (
-            "connecting"
-            if (auto_connect and session.has_active_model)
-            else ("unconfigured" if not session.has_active_model else "idle")
+        self._conn_state: ConnState = (
+            ConnState.UNCONFIGURED
+            if not session.has_active_model
+            else (ConnState.CONNECTING if auto_connect else ConnState.OFFLINE)
         )
         self._unmounted = False
+        self._shutdown_done = False
         self.ui_thread_id: int = threading.get_ident()
         self.ui_adapter = TextualUIAdapter(self)
         self.engine = AgentEngine(session=self.session, ui=self.ui_adapter)
         self._busy = False
-        self._hist_path, self._history = load_input_history()
-        self._hist_idx: int | None = None
-        self._suggest_cmds: list[str] = []
-        self._suppress_next_suggest = False
         self._turn_count = 0
-        self._progress_stack: list[tuple[int, str, float | None]] = []
-        self._progress_seq: int = 0
-        self._spinner_idx: int = 0
-        self._spinner_timer: Timer | None = None
-        self._active_tools: list[dict[str, Any]] = []
+        self._spinner = SpinnerController(self)
+        self._composer = ComposerController(self)
+
+    @property
+    def _active_tools(self) -> list[dict[str, Any]]:
+        return self._spinner.active_tools
+
+    @property
+    def _has_modal(self) -> bool:
+        return len(self.screen_stack) > 1
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="chat-scroll")
@@ -135,34 +150,43 @@ class LaiTuiApp(App[None]):
         await self._mount_welcome_hero()
         self.refresh_localized_chrome()
         if self._continue_session:
-            meta = self.session.resume_session()
-            if meta is not None:
-                await self.replay_session_messages()
-                self.append_status_line(
-                    t("cmd.resume.done", turns=meta["turns"], title=meta["title"]),
-                    "event-info",
-                )
-            else:
-                self.append_status_line(t("cmd.resume.empty"), "event-info")
+            await self._resume_previous_session()
+        self._attach_preloaded_files()
+        self.refresh_attachment_bar()
+        self.refresh_status_bar()
+        self._restore_focus()
+        self.call_after_refresh(self._restore_focus)
+        if self._auto_connect:
+            self._start_background_checks()
+
+    async def _resume_previous_session(self) -> None:
+        meta = self.session.resume_session()
+        if meta is None:
+            self.append_status_line(t("cmd.resume.empty"), "event-info")
+            return
+        await self.replay_session_messages()
+        self.append_status_line(
+            t("cmd.resume.done", turns=meta["turns"], title=meta["title"]),
+            "event-info",
+        )
+
+    def _attach_preloaded_files(self) -> None:
         for fpath in self._preload_files:
             added, errors = self.session.attach_paths(fpath)
             for err in errors:
                 self.append_status_line(f"✖ {err}", "event-err")
             for att in added:
                 self.append_status_line(t("attach.added", badge=att.badge), "event-info")
-        self.refresh_attachment_bar()
-        self.refresh_status_bar()
-        self._focus_input()
-        self.call_after_refresh(self._focus_input)
-        if self._auto_connect:
-            if self.session.has_active_model:
-                self._start_startup_probe()
-            else:
-                self._conn_state = "unconfigured"
-                self.refresh_status_bar()
-                self.append_status_line(t("app.no_model_hint"), "event-info")
-            if self._check_updates:
-                self._start_update_check()
+
+    def _start_background_checks(self) -> None:
+        if self.session.has_active_model:
+            self._start_startup_probe()
+        else:
+            self._conn_state = ConnState.UNCONFIGURED
+            self.refresh_status_bar()
+            self.append_status_line(t("app.no_model_hint"), "event-info")
+        if self._check_updates:
+            self._start_update_check()
 
     def _start_update_check(self) -> None:
         """Silently check for newer versions in a background daemon thread using `check_for_updates`."""
@@ -196,7 +220,7 @@ class LaiTuiApp(App[None]):
                     return
 
                 def _notify_connected() -> None:
-                    self._conn_state = "connected"
+                    self._conn_state = ConnState.CONNECTED
                     self.refresh_status_bar()
 
                 try:
@@ -211,7 +235,7 @@ class LaiTuiApp(App[None]):
                     first_line = first_line[:117] + "..."
 
                 def _notify_offline() -> None:
-                    self._conn_state = "offline"
+                    self._conn_state = ConnState.OFFLINE
                     self.refresh_status_bar()
                     self.append_status_line(pipe.offline_hint(first_line), "event-warn")
 
@@ -222,61 +246,68 @@ class LaiTuiApp(App[None]):
 
         threading.Thread(target=_probe, daemon=True, name="lai-startup-probe").start()
 
-    def _focus_input(self) -> None:
-        """Keep focus on the bottom chat input whenever no modal dialog is active."""
-        if len(self.screen_stack) > 1:
+    def _restore_focus(self) -> None:
+        """Focus the active interactive surface: drawer when open, otherwise bottom composer."""
+        if self._has_modal:
             return
         try:
-            self.query_one("#chat-input", ChatComposer).focus()
+            if self._is_drawer_open():
+                self.query_one("#drawer-scroll", VerticalScroll).focus()
+            else:
+                self.query_one("#chat-input", ChatComposer).focus()
         except Exception:
             pass
 
-    def on_app_focus(self, event: AppFocus) -> None:
-        self._focus_input()
-
-    def on_screen_resume(self) -> None:
-        self._focus_input()
-
-    def on_click(self, event: Click) -> None:
-        if len(self.screen_stack) > 1:
+    def _shutdown_session(self) -> None:
+        if self._shutdown_done:
             return
-        if not isinstance(event.widget, (Button, CollapsibleTitle, OptionList, Input, TextArea)):
-            self._focus_input()
-
-    def on_unmount(self) -> None:
+        self._shutdown_done = True
         self._unmounted = True
         self.engine.cancel()
         self.ui_adapter.cancel_pending_modals()
         self.session.close()
 
+    def on_app_focus(self, event: AppFocus) -> None:
+        self._restore_focus()
+
+    def on_screen_resume(self) -> None:
+        self._restore_focus()
+
+    def on_click(self, event: Click) -> None:
+        if self._has_modal:
+            return
+        if not isinstance(event.widget, (Button, CollapsibleTitle, OptionList, Input, TextArea)):
+            self._restore_focus()
+
+    def on_unmount(self) -> None:
+        self._shutdown_session()
+
     def _welcome_hero_info(self) -> str:
+        spec = CONN_BADGE_SPECS[self._conn_state]
         if not self.session.has_active_model:
             session_tag = t("hero.no_model_label")
-            model_line = t("hero.no_model_hint")
+            model_line = spec.hero_fallback()
         else:
             pipe = self.session.remote_pipe
-            connected = self._conn_state == "connected"
-            if pipe is not None:
-                session_tag = pipe.display_label(connected=connected)
-                model_display = pipe.display_model(connected=True) if connected else ""
-            else:
-                session_tag = self.session.active_backend_short_name
-                model_display = ""
+            connected = self._conn_state == ConnState.CONNECTED
+            session_tag = (
+                pipe.display_label(connected=connected)
+                if pipe is not None
+                else self.session.active_backend_short_name
+            )
+            model_display = (
+                pipe.display_model(connected=True) if (pipe is not None and connected) else ""
+            )
+            model_line = model_display or spec.hero_fallback()
 
-            if connected:
-                model_line = model_display or t("hero.model_offline")
-            elif self._conn_state == "connecting":
-                model_line = t("hero.model_pending")
-            else:
-                model_line = t("hero.model_offline")
-
-        lines = [
-            f"[bold #7aa2f7]LAI {__version__}[/bold #7aa2f7]",
-            f"[#a9b1d6]{rich_escape(session_tag)}[/#a9b1d6]",
-            f"[#828bb8]{rich_escape(model_line)}[/#828bb8]",
-            f"[#5c658a]{rich_escape(_compact_cwd())}[/#5c658a]",
-        ]
-        return "\n".join(lines)
+        return "\n".join(
+            [
+                f"[bold #7aa2f7]LAI {__version__}[/bold #7aa2f7]",
+                f"[#a9b1d6]{rich_escape(session_tag)}[/#a9b1d6]",
+                f"[#828bb8]{rich_escape(model_line)}[/#828bb8]",
+                f"[#5c658a]{rich_escape(_compact_cwd())}[/#5c658a]",
+            ]
+        )
 
     async def _mount_welcome_hero(self) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
@@ -325,7 +356,7 @@ class LaiTuiApp(App[None]):
             self.notify(t("attach.added", badge=", ".join(added_badges)))
 
     def action_paste_attachment(self) -> None:
-        if len(self.screen_stack) > 1:
+        if self._has_modal or self._is_drawer_open():
             return
         att, status = self.session.attach_from_clipboard()
         if att is not None:
@@ -340,15 +371,15 @@ class LaiTuiApp(App[None]):
                 inp.insert(clip_txt)
                 inp.sync_height()
             return
-        if status == "empty":
-            self.notify(t("attach.clipboard_empty"))
-        elif status == "unsupported":
-            self.notify(t("attach.clipboard_unsupported"), severity="warning")
+        notice = _CLIPBOARD_NOTICES.get(status)
+        if notice is not None:
+            msg_fn, severity = notice
+            self.notify(msg_fn(), severity=severity)  # type: ignore[arg-type]
         else:
             self.notify(t("attach.clipboard_failed", err=status), severity="error")
 
     def action_clear_attachments(self) -> None:
-        if len(self.screen_stack) > 1:
+        if self._has_modal or self._is_drawer_open():
             return
         removed = self.session.clear_attachments()
         if removed:
@@ -356,16 +387,11 @@ class LaiTuiApp(App[None]):
             self.notify(t("attach.cleared", count=removed))
 
     def refresh_status_bar(self) -> None:
-        pipe = self.session.remote_pipe
-        if not self.session.has_active_model:
-            self._conn_state = "unconfigured"
-        elif pipe is not None and pipe.is_alive():
-            self._conn_state = "connected"
-        elif self._conn_state in ("connected", "unconfigured") or (
-            self._conn_state == "connecting" and pipe is not None and pipe.is_closed
-        ):
-            self._conn_state = "offline"
-
+        self._conn_state = resolve_conn_state(
+            self._conn_state,
+            has_active_model=self.session.has_active_model,
+            pipe=self.session.remote_pipe,
+        )
         if self.query("#hero-info"):
             self.query_one("#hero-info", Static).update(self._welcome_hero_info())
 
@@ -377,34 +403,15 @@ class LaiTuiApp(App[None]):
         bar_width = 6
         filled = min(bar_width, int(round(ratio * bar_width)))
         gauge = ("▓" * filled) + ("░" * (bar_width - filled))
-        if pct >= 80:
-            gauge_style = "#f7768e"
-        elif pct >= 60:
-            gauge_style = "#e0af68"
-        else:
-            gauge_style = "#7aa2f7"
+        stats = t("app.toolbar_stats", turns=self.session.user_turns(), think=think_part).lstrip()
 
-        stats = t(
-            "app.toolbar_stats",
-            turns=self.session.user_turns(),
-            think=think_part,
-        ).lstrip()
-
-        backend_name = self.session.active_backend_short_name
+        badge_text, badge_style = format_conn_badge(
+            self._conn_state, self.session.active_backend_short_name
+        )
         bar = Text(" ")
-        if self._conn_state == "connected":
-            bar.append(t("app.conn_connected", name=backend_name), style="#9ece6a")
-            bar.append(" · ")
-        elif self._conn_state == "connecting":
-            bar.append(t("app.conn_connecting", name=backend_name), style="#e0af68")
-            bar.append(" · ")
-        elif self._conn_state == "unconfigured":
-            bar.append(f"○ {backend_name}", style="#e0af68")
-            bar.append(" · ")
-        elif self._conn_state == "offline":
-            bar.append(t("app.conn_offline", name=backend_name), style="#f7768e")
-            bar.append(" · ")
-        bar.append(f"{gauge} {pct}%", style=gauge_style)
+        bar.append(badge_text, style=badge_style)
+        bar.append(" · ")
+        bar.append(f"{gauge} {pct}%", style=resolve_gauge_style(pct))
         bar.append(" · ")
         bar.append(stats)
         self.query_one("#status-bar", Static).update(bar)
@@ -414,62 +421,14 @@ class LaiTuiApp(App[None]):
         if force or scroll.scroll_y >= scroll.max_scroll_y - 4:
             scroll.scroll_end(animate=False)
 
-    def _format_progress_text(self, frame: str) -> str:
-        if not self._progress_stack:
-            return ""
-        _, label, started_at = self._progress_stack[-1]
-        if started_at is not None:
-            elapsed = time.monotonic() - started_at
-            return f"{frame} {label} {elapsed:.1f}s"
-        return f"{frame} {label}"
-
-    def _sync_progress_bar(self) -> None:
-        bar = self.query_one("#progress-bar", Static)
-        if self._progress_stack:
-            frame = _SPINNER_FRAMES[self._spinner_idx]
-            bar.update(self._format_progress_text(frame))
-            bar.styles.display = "block"
-            self._ensure_spinner_running()
-        else:
-            bar.styles.display = "none"
-            self._stop_spinner_if_idle()
-
-    def _tick_spinner(self) -> None:
-        self._spinner_idx = (self._spinner_idx + 1) % len(_SPINNER_FRAMES)
-        frame = _SPINNER_FRAMES[self._spinner_idx]
-        if self._progress_stack:
-            self.query_one("#progress-bar", Static).update(self._format_progress_text(frame))
-        for active in self._active_tools:
-            box: Collapsible = active["box"]
-            box.title = f"{frame} {t('tui.tool.running', name=active['label'])}"
-
-    def _ensure_spinner_running(self) -> None:
-        if self._spinner_timer is None:
-            self._spinner_timer = self.set_interval(0.09, self._tick_spinner)
-
-    def _stop_spinner_if_idle(self) -> None:
-        if not self._progress_stack and not self._active_tools and self._spinner_timer is not None:
-            self._spinner_timer.stop()
-            self._spinner_timer = None
-
     def push_progress(self, label: str, *, track_elapsed: bool = False) -> int:
-        self._progress_seq += 1
-        token = self._progress_seq
-        started_at = time.monotonic() if track_elapsed else None
-        self._progress_stack.append((token, label, started_at))
-        self._sync_progress_bar()
-        return token
+        return self._spinner.push_progress(label, track_elapsed=track_elapsed)
 
     def pop_progress(self, token: int) -> None:
-        self._progress_stack = [item for item in self._progress_stack if item[0] != token]
-        self._sync_progress_bar()
+        self._spinner.pop_progress(token)
 
     def set_progress(self, label: str | None, *, track_elapsed: bool = False) -> None:
-        self._progress_stack.clear()
-        if label:
-            self.push_progress(label, track_elapsed=track_elapsed)
-        else:
-            self._sync_progress_bar()
+        self._spinner.set_progress(label, track_elapsed=track_elapsed)
 
     def append_status_line(self, message: str, css_class: str = "event-info") -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
@@ -492,40 +451,21 @@ class LaiTuiApp(App[None]):
 
     def append_tool_start(self, name: str, arguments: dict[str, Any], label: str = "") -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        frame = _SPINNER_FRAMES[self._spinner_idx]
         display_label = label or name
         body = Static(format_tool_payload(name, arguments), classes="tool-body")
         box = Collapsible(
             body,
-            title=f"{frame} {t('tui.tool.running', name=display_label)}",
+            title=f"{self._spinner.current_frame} {t('tui.tool.running', name=display_label)}",
             collapsed=True,
             classes="tool-card",
         )
         scroll.mount(box)
-        self._active_tools.append(
-            {
-                "name": name,
-                "label": display_label,
-                "arguments": arguments,
-                "box": box,
-                "body": body,
-            }
-        )
-        self._ensure_spinner_running()
+        self._spinner.register_tool(name, display_label, arguments, box, body)
         self._scroll_if_near_bottom()
 
-    def _pop_active_tool(self, name: str = "") -> dict[str, Any] | None:
-        if not self._active_tools:
-            return None
-        if name:
-            for idx, item in enumerate(self._active_tools):
-                if item["name"] == name:
-                    return self._active_tools.pop(idx)
-        return self._active_tools.pop(0)
-
     def finish_tool_call(self, name: str, output: str, approved: bool) -> None:
-        active = self._pop_active_tool(name)
-        self._stop_spinner_if_idle()
+        active = self._spinner.pop_tool(name)
+        self._spinner.stop_if_idle()
         if active is None:
             if not approved:
                 self.append_status_line(f"⚠ {t('tool.denied')}", "event-warn")
@@ -545,46 +485,43 @@ class LaiTuiApp(App[None]):
 
     def cancel_active_tools(self) -> None:
         """Finalize any tool cards left spinning when a turn is cancelled or aborts."""
-        if not self._active_tools:
-            self._stop_spinner_if_idle()
-            return
-        remaining = list(self._active_tools)
-        self._active_tools.clear()
-        for active in remaining:
-            box: Collapsible = active["box"]
-            body: Static = active["body"]
-            label = active["label"]
-            box.add_class("-denied")
-            box.title = t("tui.tool.denied_title", name=label)
-            body.update(format_tool_payload(active["name"], active["arguments"], denied=True))
-        self._stop_spinner_if_idle()
-        self._scroll_if_near_bottom()
+        if self._spinner.cancel_all_tools():
+            self._scroll_if_near_bottom()
+
+    def _is_drawer_open(self) -> bool:
+        try:
+            return self.query_one("#transient-drawer", Vertical).styles.display != "none"
+        except Exception:
+            return False
 
     def show_transient_drawer(
         self, title: str, body: str, markdown: bool = False, markup: bool = False
     ) -> None:
         drawer = self.query_one("#transient-drawer", Vertical)
+        self._composer.hide_suggestions()
         self.query_one("#drawer-title", Static).update(title)
         self.query_one("#drawer-close-hint", Static).update(t("tui.drawer.close_hint"))
         dscroll = self.query_one("#drawer-scroll", VerticalScroll)
         dscroll.remove_children()
-        if markdown:
-            body_widget: Markdown | Static = Markdown(body)
-        elif markup:
-            body_widget = Static(body, markup=True)
-        else:
-            body_widget = Static(render_panel_body(body))
-        dscroll.mount(body_widget)
+        dscroll.mount(build_panel_body(body, markdown=markdown, markup=markup))
         dscroll.scroll_home(animate=False)
         drawer.styles.display = "block"
+        self.query_one("#chat-input", ChatComposer).disabled = True
+        self.query_one("#composer-dock").add_class("-locked")
+        dscroll.can_focus = True
+        dscroll.focus()
 
     def dismiss_transient_drawer(self) -> bool:
         drawer = self.query_one("#transient-drawer", Vertical)
-        if drawer.styles.display != "none":
-            drawer.styles.display = "none"
-            self._focus_input()
-            return True
-        return False
+        if drawer.styles.display == "none":
+            return False
+        drawer.styles.display = "none"
+        dscroll = self.query_one("#drawer-scroll", VerticalScroll)
+        dscroll.can_focus = False
+        self.query_one("#chat-input", ChatComposer).disabled = False
+        self.query_one("#composer-dock").remove_class("-locked")
+        self._restore_focus()
+        return True
 
     def append_panel_card(
         self,
@@ -598,13 +535,11 @@ class LaiTuiApp(App[None]):
             self.show_transient_drawer(title, body, markdown=markdown, markup=markup)
             return
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        if markdown:
-            body_widget: Markdown | Static = Markdown(body)
-        elif markup:
-            body_widget = Static(body, markup=True)
-        else:
-            body_widget = Static(render_panel_body(body))
-        card = Vertical(Static(title, classes="panel-title"), body_widget, classes="panel-card")
+        card = Vertical(
+            Static(title, classes="panel-title"),
+            build_panel_body(body, markdown=markdown, markup=markup),
+            classes="panel-card",
+        )
         scroll.mount(card)
         self._scroll_if_near_bottom(force=True)
 
@@ -617,9 +552,9 @@ class LaiTuiApp(App[None]):
     def append_export_card(
         self, file_path: Path, row_count: int | None = None, tool_name: str = ""
     ) -> None:
-        active = self._pop_active_tool(tool_name)
+        active = self._spinner.pop_tool(tool_name)
         if active is not None:
-            self._stop_spinner_if_idle()
+            self._spinner.stop_if_idle()
             active["box"].add_class("-done")
             active["box"].title = t(
                 "tui.tool.exported_title", name=active["label"], filename=file_path.name
@@ -629,8 +564,7 @@ class LaiTuiApp(App[None]):
         self._scroll_if_near_bottom(force=True)
 
     async def clear_chat_view(self) -> None:
-        self._active_tools.clear()
-        self._stop_spinner_if_idle()
+        self._spinner.clear_tools()
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         await scroll.remove_children()
         self._turn_count = 0
@@ -642,6 +576,7 @@ class LaiTuiApp(App[None]):
         await self.clear_chat_view()
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         skip_next_ack = False
+        speaker = self.session.assistant_name or "LAI"
         for msg in self.session.messages[1:]:
             role = msg.get("role")
             content = str(msg.get("content", "")).strip()
@@ -657,16 +592,8 @@ class LaiTuiApp(App[None]):
                     skip_next_ack = False
                     continue
                 if content:
-                    speaker = self.session.assistant_name or "LAI"
-                    header_txt = Text()
-                    header_txt.append("● ", style="bold green")
-                    header_txt.append(speaker, style="bold white")
-                    container = Vertical(
-                        Static(header_txt, classes="assistant-header"),
-                        Markdown(content, classes="assistant-md")
-                        if not self.session.raw_mode
-                        else Static(content, classes="assistant-raw", markup=False),
-                        classes="assistant-turn",
+                    container, _ = build_assistant_turn(
+                        speaker, content, raw_mode=self.session.raw_mode
                     )
                     await scroll.mount(container)
         self.refresh_status_bar()
@@ -699,14 +626,7 @@ class LaiTuiApp(App[None]):
     ) -> dict[str, Any]:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         speaker = assistant_name or self.session.assistant_name or "LAI"
-        header_txt = Text()
-        header_txt.append("● ", style="bold green")
-        header_txt.append(speaker, style="bold white")
-        header = Static(header_txt, classes="assistant-header")
-        answer_widget: Markdown | Static = (
-            Static("", classes="assistant-raw", markup=False) if raw_mode else Markdown("", classes="assistant-md")
-        )
-        container = Vertical(header, answer_widget, classes="assistant-turn")
+        container, answer_widget = build_assistant_turn(speaker, "", raw_mode=raw_mode)
         await scroll.mount(container)
         self._scroll_if_near_bottom(force=True)
         return {
@@ -747,8 +667,7 @@ class LaiTuiApp(App[None]):
         self._scroll_if_near_bottom()
 
     def update_stream_answer(self, handle: dict[str, Any], text: str, raw_mode: bool) -> None:
-        widget = handle["answer"]
-        widget.update(text)
+        handle["answer"].update(text)
         self._scroll_if_near_bottom()
 
     def finish_assistant_stream(self, handle: dict[str, Any], elapsed: float) -> None:
@@ -757,13 +676,12 @@ class LaiTuiApp(App[None]):
         self._scroll_if_near_bottom()
 
     def action_toggle_latest_thinking(self) -> None:
-        if len(self.screen_stack) > 1:
+        if self._has_modal:
             return
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         boxes = list(scroll.query(".thinking-box"))
         if boxes:
-            latest = boxes[-1]
-            latest.collapsed = not latest.collapsed
+            boxes[-1].collapsed = not boxes[-1].collapsed
             return
         if self.session.thinking_history:
             latest_text = self.session.thinking_history[-1]
@@ -776,12 +694,10 @@ class LaiTuiApp(App[None]):
             self.append_status_line(t("app.no_thinking"), "event-info")
 
     def action_dismiss_suggest(self) -> None:
-        if len(self.screen_stack) > 1:
+        if self._has_modal:
             return
-        suggest = self.query_one("#cmd-suggest", OptionList)
-        if suggest.styles.display != "none":
-            suggest.styles.display = "none"
-            self.query_one("#chat-input", ChatComposer).focus()
+        if self._composer.hide_suggestions():
+            self._restore_focus()
             return
         if self.dismiss_transient_drawer():
             return
@@ -789,7 +705,7 @@ class LaiTuiApp(App[None]):
             self.engine.cancel()
 
     def action_handle_ctrl_c(self) -> None:
-        if len(self.screen_stack) > 1:
+        if self._has_modal:
             try:
                 self.screen.dismiss(None)
             except Exception:
@@ -818,153 +734,62 @@ class LaiTuiApp(App[None]):
 
         def _on_confirm(confirmed: bool | None) -> None:
             if confirmed:
-                self._unmounted = True
-                self.engine.cancel()
-                self.ui_adapter.cancel_pending_modals()
-                self.session.close()
+                self._shutdown_session()
                 self.exit()
             else:
                 self.session.should_exit = False
-                self._focus_input()
+                self._restore_focus()
 
         self.push_screen(ConfirmExitModal(), _on_confirm)
 
-    def _update_command_suggestions(self, value: str) -> None:
-        suggest = self.query_one("#cmd-suggest", OptionList)
-        stripped = value.lstrip()
-        if stripped.startswith("/") and "\n" not in stripped:
-            matches = commands.complete(stripped, self.session.registry)
-            if matches:
-                suggest.clear_options()
-                self._suggest_cmds = [cmd for cmd, _ in matches]
-                col_w = min(28, max(10, max(len(cmd.strip()) for cmd, _ in matches)))
-                for cmd, desc in matches:
-                    suggest.add_option(
-                        Option(
-                            f"[bold #7aa2f7]{cmd.strip():<{col_w}}[/bold #7aa2f7]  [dim]{rich_escape(desc)}[/dim]"
-                        )
-                    )
-                suggest.highlighted = 0
-                suggest.styles.display = "block"
-                return
-        self._suggest_cmds = []
-        suggest.styles.display = "none"
-
     @on(TextArea.Changed, "#chat-input")
     def _on_input_changed(self, event: TextArea.Changed) -> None:
-        if self._suppress_next_suggest:
-            self._suppress_next_suggest = False
-            return
-        self._update_command_suggestions(event.text_area.text)
+        self._composer.update_suggestions(event.text_area.text)
 
     @on(OptionList.OptionSelected, "#cmd-suggest")
     def _on_suggest_selected(self, event: OptionList.OptionSelected) -> None:
-        idx = event.option_index
-        if 0 <= idx < len(self._suggest_cmds):
-            cmd = self._suggest_cmds[idx]
-            inp = self.query_one("#chat-input", ChatComposer)
-            self.query_one("#cmd-suggest", OptionList).styles.display = "none"
-            inp.set_text(cmd)
-            inp.focus()
-            if not cmd.endswith(" "):
-                self._submit_text(cmd.strip())
-                inp.set_text("")
+        cmd_to_run = self._composer.select_suggestion(event.option_index)
+        if cmd_to_run is not None:
+            self._submit_text(cmd_to_run)
+            self.query_one("#chat-input", ChatComposer).set_text("")
 
     def handle_composer_nav(self, key: str) -> bool:
         """Intercept Up/Down/Tab in ChatComposer for command menu & input history."""
-        inp = self.query_one("#chat-input", ChatComposer)
-        suggest = self.query_one("#cmd-suggest", OptionList)
-        if suggest.styles.display != "none" and self._suggest_cmds:
-            if key == "down":
-                suggest.action_cursor_down()
-                return True
-            if key == "up":
-                suggest.action_cursor_up()
-                return True
-            if key == "tab":
-                idx = suggest.highlighted or 0
-                if 0 <= idx < len(self._suggest_cmds):
-                    cmd = self._suggest_cmds[idx]
-                    if cmd.endswith(" "):
-                        # Advance straight into the next level of subcommand suggestions
-                        inp.set_text(cmd)
-                        self._update_command_suggestions(cmd)
-                    else:
-                        self._suppress_next_suggest = True
-                        inp.set_text(cmd)
-                        suggest.styles.display = "none"
-                return True
-
-        row = inp.cursor_location[0]
-        last_row = max(0, inp.document.line_count - 1)
-        if key == "up" and row == 0 and self._history:
-            if self._hist_idx is None:
-                self._hist_idx = len(self._history) - 1
-            elif self._hist_idx > 0:
-                self._hist_idx -= 1
-            inp.set_text(self._history[self._hist_idx])
-            return True
-        if key == "down" and row == last_row and self._hist_idx is not None:
-            if self._hist_idx < len(self._history) - 1:
-                self._hist_idx += 1
-                inp.set_text(self._history[self._hist_idx])
-            else:
-                self._hist_idx = None
-                inp.set_text("")
-            return True
-        return False
+        return self._composer.handle_nav(key)
 
     def on_key(self, event: Key) -> None:
-        if len(self.screen_stack) > 1:
+        if self._has_modal or self._is_drawer_open():
             return
         inp = self.query_one("#chat-input", ChatComposer)
-        if not inp.has_focus:
-            if event.is_printable and event.character:
-                inp.focus()
-                inp.insert(event.character)
-                event.prevent_default()
+        if not inp.disabled and not inp.has_focus and event.is_printable and event.character:
+            inp.focus()
+            inp.insert(event.character)
+            event.prevent_default()
 
     @on(ChatComposer.Submitted, "#chat-input")
     def _on_input_submitted(self, event: ChatComposer.Submitted) -> None:
-        suggest = self.query_one("#cmd-suggest", OptionList)
-        text = event.value.strip()
-        if (
-            suggest.styles.display != "none"
-            and self._suggest_cmds
-            and text.startswith("/")
-            and "\n" not in text
-        ):
-            idx = suggest.highlighted or 0
-            if 0 <= idx < len(self._suggest_cmds):
-                chosen = self._suggest_cmds[idx]
-                suggest.styles.display = "none"
-                if chosen.endswith(" "):
-                    event.composer.set_text(chosen)
-                    self._update_command_suggestions(chosen)
-                    return
-                text = chosen.strip()
-
-        suggest.styles.display = "none"
-        event.composer.set_text("")
-        if not text and not self.session.pending_attachments:
+        text = self._composer.resolve_submission(event.value, event.composer)
+        if text is None:
             return
-        self._submit_text(text)
+        if not text and not self.session.pending_attachments:
+            event.composer.set_text("")
+            return
+        if self._submit_text(text):
+            event.composer.set_text("")
 
-    def _submit_text(self, text: str) -> None:
+    def _submit_text(self, text: str) -> bool:
         if self._busy:
             if text and commands.can_run_while_busy(text, self.session.registry):
                 self._handle_readonly_command(text)
-                return
+                return True
             self.notify(t("tui.busy_notice"), severity="warning")
-            return
+            return False
         if text and not text.startswith("/"):
             self.dismiss_transient_drawer()
         self._busy = True
-        if text:
-            self._history.append(text)
-            self._hist_idx = None
-            append_input_history(self._hist_path, text)
+        self._composer.record_history(text)
         self._handle_submission(text)
+        return True
 
     @work(thread=True, exclusive=False)
     def _handle_readonly_command(self, raw_cmd: str) -> None:

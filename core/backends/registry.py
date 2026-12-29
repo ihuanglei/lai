@@ -68,7 +68,12 @@ def register_backend(
     )
 
 
-def refresh_provider_models(provider_name: str, *, timeout: float = 8.0) -> list[ModelOption]:
+def refresh_provider_models(
+    provider_name: str,
+    *,
+    timeout: float = 8.0,
+    raise_on_error: bool = False,
+) -> list[ModelOption]:
     """Fetch live model IDs via the provider's registered discoverer and cache them locally."""
     spec = get_model_spec(provider_name)
     if spec is None:
@@ -82,6 +87,8 @@ def refresh_provider_models(provider_name: str, *, timeout: float = 8.0) -> list
     try:
         ids = adapter.discover_models(spec, api_key, timeout)
     except Exception:
+        if raise_on_error:
+            raise
         return get_cached_provider_models(spec.name)
 
     if ids:
@@ -112,7 +119,7 @@ def create_backend(
     use_daemon: bool | None = None,
 ) -> InferenceBackend:
     """Instantiate the requested inference backend uniformly via `MODEL_REGISTRY`."""
-    raw = (model_target or get_active_model_name() or DEFAULT_MODEL_NAME).strip().lower()
+    raw = (model_target or get_active_model_name() or DEFAULT_MODEL_NAME).strip()
     if not raw:
         raise ValueError(t("model.none_selected"))
     resolved = resolve_model_target(raw)

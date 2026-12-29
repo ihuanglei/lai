@@ -269,13 +269,20 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             app._submit_text("/help")
             await pilot.pause(0.15)
             drawer = app.query_one("#transient-drawer")
+            dscroll = app.query_one("#drawer-scroll")
+            composer = app.query_one("#chat-input")
             self.assertEqual(drawer.styles.display, "block")
+            self.assertTrue(composer.disabled)
+            self.assertTrue(dscroll.can_focus)
+            self.assertTrue(dscroll.has_focus)
             self.assertEqual(len(app.query("#chat-scroll .panel-card")), 0)
 
-            # First Esc closes the transient drawer without cancelling inference
+            # First Esc closes the transient drawer, re-enables composer, without cancelling inference
             await pilot.press("escape")
             await pilot.pause(0.05)
             self.assertEqual(drawer.styles.display, "none")
+            self.assertFalse(dscroll.can_focus)
+            self.assertFalse(composer.disabled)
             self.assertTrue(app._busy)
 
             # Second Esc cancels the active inference cleanly without emitting ErrorEvent
@@ -284,6 +291,31 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app._busy)
             self.assertEqual(len(app.query(".event-err")), 0)
             self.assertGreaterEqual(len(app.query(".event-warn")), 1)
+
+    async def test_ui_thread_modal_guard_and_multiline_history(self) -> None:
+        from ui.tui.modals import ConfirmExitModal
+        from ui.tui.widgets import append_input_history, load_input_history
+
+        app = self._make_zero_skill_app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.05)
+            # Calling _show_modal on the UI thread must fail fast instead of deadlocking
+            with self.assertRaises(RuntimeError):
+                app.ui_adapter._show_modal(ConfirmExitModal())
+
+            # Busy submission must NOT erase the user's drafted composer text
+            app._busy = True
+            composer = app.query_one("#chat-input")
+            composer.set_text("my draft message")
+            app._on_input_submitted(composer.Submitted(composer, "my draft message"))
+            self.assertEqual(composer.text, "my draft message")
+            app._busy = False
+
+        # Multiline input history including `#` lines round-trips cleanly
+        hist_path, _ = load_input_history()
+        append_input_history(hist_path, "line 1\n# heading\nline 3")
+        _, loaded = load_input_history()
+        self.assertEqual(loaded[-1], "line 1\n# heading\nline 3")
 
 
 if __name__ == "__main__":

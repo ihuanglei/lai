@@ -56,8 +56,12 @@ def _convert_messages_to_openai(messages: list[dict[str, Any]]) -> list[dict[str
     converted: list[dict[str, Any]] = []
     pending_tool_ids: list[tuple[str, str]] = []
     call_seq = 0
+    last_user_idx = max(
+        (i for i, m in enumerate(messages) if str(m.get("role") or "") == "user"),
+        default=-1,
+    )
 
-    for msg in messages:
+    for msg_idx, msg in enumerate(messages):
         role = str(msg.get("role") or "")
         content = msg.get("content", "")
 
@@ -87,6 +91,10 @@ def _convert_messages_to_openai(messages: list[dict[str, Any]]) -> list[dict[str
             raw_calls = msg.get("tool_calls") or []
             out_msg: dict[str, Any] = {"role": "assistant", "content": str(content or "")}
             if raw_calls:
+                # Forward in-turn reasoning_content for multi-step reasoning models (stripped on later turns).
+                reasoning = str(msg.get("reasoning") or "").strip()
+                if reasoning and msg_idx > last_user_idx:
+                    out_msg["reasoning_content"] = reasoning
                 oai_calls: list[dict[str, Any]] = []
                 for call in raw_calls:
                     call_seq += 1
@@ -310,12 +318,14 @@ class OpenAICompatBackend(InferenceBackend):
                 raise RuntimeError(str(exc) or exc.__class__.__name__) from exc
 
         progress_runner(t("pipe.fetching_status"), _probe)
-        self._connected = True
+        with self._lock:
+            self._closed_intentionally = False
+            self._connected = True
 
     def close(self) -> None:
-        self._closed_intentionally = True
-        self._connected = False
         with self._lock:
+            self._closed_intentionally = True
+            self._connected = False
             resp = self._active_resp
             self._active_resp = None
         if resp is not None:
@@ -346,7 +356,9 @@ class OpenAICompatBackend(InferenceBackend):
         payload: dict[str, Any],
         progress_runner: Callable[[str, Callable[[], Any]], Any] = passthrough_progress,
     ) -> Iterator[dict[str, Any]]:
-        self._closed_intentionally = False
+        with self._lock:
+            if self._closed_intentionally:
+                return
         url = f"{self.spec.base_url.rstrip('/')}/chat/completions"
         req_data = json.dumps(self._build_request_body(payload), ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=req_data, headers=self._headers(), method="POST")
@@ -372,6 +384,7 @@ class OpenAICompatBackend(InferenceBackend):
         think_state: dict[str, Any] = {"in_think": False, "buf": ""}
         tool_acc: dict[int, dict[str, str]] = {}
         saw_done = False
+        finish_reason = ""
 
         try:
             for raw_line in resp:
@@ -405,6 +418,7 @@ class OpenAICompatBackend(InferenceBackend):
                     continue
                 choice0 = choices[0] if isinstance(choices[0], dict) else {}
                 if choice0.get("finish_reason"):
+                    finish_reason = str(choice0["finish_reason"])
                     saw_done = True
                 delta = choice0.get("delta") or {}
                 if not isinstance(delta, dict):
@@ -439,6 +453,12 @@ class OpenAICompatBackend(InferenceBackend):
 
             if not saw_done:
                 yield {"type": "error", "message": "Stream ended unexpectedly before completion"}
+                return
+            if finish_reason and finish_reason not in ("stop", "tool_calls", "function_call", "length"):
+                yield {
+                    "type": "error",
+                    "message": f"Model stopped abnormally (finish_reason={finish_reason})",
+                }
                 return
 
             yield from _flush_inline_think(think_state)
