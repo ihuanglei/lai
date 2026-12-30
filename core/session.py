@@ -324,7 +324,7 @@ class ChatSession:
     agents_chars: int = 0
     memory_chars: int = 0
     prompt_date: str = ""
-    _profile_mtimes: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    _profile_mtimes: tuple[float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0)
     model_profile: str = ""
     remote_pipe: InferenceBackend | None = None
     last_exported_file: Path | None = None
@@ -469,18 +469,21 @@ class ChatSession:
             return None
         return max(files, key=lambda p: p.stat().st_mtime)
 
-    def _current_profile_mtimes(self) -> tuple[float, float, float, float]:
+    def _current_profile_mtimes(self) -> tuple[float, float, float, float, float]:
         return (
             _file_mtime(get_lai_file()),
             _file_mtime(get_agents_file()),
             _file_mtime(get_memory_file()),
             _file_mtime(get_memory_store_file()),
+            _file_mtime(get_workspace_dir() / "skills"),
         )
 
     def ensure_current_date(self) -> None:
-        """Auto-refresh system prompt if the date rolled over or LAI.md / AGENTS.md / MEMORY.md changed."""
+        """Auto-refresh system prompt if the date rolled over or profile/skills files changed."""
         today, _ = get_today_info()
         mtimes = self._current_profile_mtimes()
+        if mtimes[4] != self._profile_mtimes[4] and not getattr(self.registry, "_explicit_dir", False):
+            self.registry.discover()
         if self.prompt_date != today or self._profile_mtimes != mtimes:
             self.refresh_system_prompt(reset_messages=False)
 
@@ -508,6 +511,7 @@ class ChatSession:
             _file_mtime(agents_path),
             _file_mtime(mem_path),
             _file_mtime(get_memory_store_file()),
+            _file_mtime(get_workspace_dir() / "skills"),
         )
 
         primary_persona = self.base_system.strip() or lai_body

@@ -171,6 +171,37 @@ class SkillInstallerTest(unittest.TestCase):
         commands.dispatch(sess, ui, "/skill")
         self.assertTrue(any(isinstance(e, PanelEvent) and e.transient for e in ui.events))
 
+    def test_skill_manager_agent_tools_and_hot_activation(self) -> None:
+        reg = SkillRegistry()
+        ui = _CaptureUI(confirm_yes=True)
+        reg.bind_ui(ui)
+        self.assertIn("skill_manager", reg._skill_map)
+        reg.activate("skill_manager")
+
+        # Install a skill with package.json via agent tool
+        src_doc = self._make_sample_skill_dir("agent-installed", extra_script=True)
+        res = json.loads(reg.execute("skill_install", {"source": str(src_doc)}))
+        self.assertEqual(res["status"], "installed")
+        self.assertEqual(res["name"], "agent-installed")
+        self.assertTrue(any("npm install" in d["command"] for d in res.get("dependency_commands", [])))
+
+        # Immediately loadable in the same turn without restarting
+        act = reg.activate("agent-installed")
+        self.assertEqual(act["status"], "activated")
+
+        # Executable entry requires interactive confirmation; rejecting cancels install
+        src_exec = self._make_sample_skill_dir("agent-exec", entry="scripts/run.py")
+        reg.bind_ui(_CaptureUI(confirm_yes=False))
+        res_cancel = json.loads(reg.execute("skill_install", {"source": str(src_exec)}))
+        self.assertEqual(res_cancel["status"], "cancelled")
+
+        # List & remove via agent tools
+        listed = json.loads(reg.execute("skill_list", {}))
+        self.assertEqual(listed["count"], 1)
+        removed = json.loads(reg.execute("skill_remove", {"name": "agent-installed"}))
+        self.assertEqual(removed["status"], "removed")
+        self.assertEqual(list_installed_skills(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

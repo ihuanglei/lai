@@ -195,6 +195,66 @@ class SkillRegistry:
     def bind_ui(self, ui: Any) -> None:
         self._ui = ui
 
+    def _register_skill_dir_unlocked(self, child: Path) -> SkillMeta | None:
+        """Parse and register a single skill directory without disturbing other active skills."""
+        if not child.is_dir() or child.name.startswith(("_", ".")):
+            return None
+        skill_md = child / "SKILL.md"
+        if not skill_md.is_file():
+            return None
+
+        meta, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+        if meta.get("enabled") is False:
+            return None
+
+        name = str(meta.get("name") or child.name)
+        title = str(meta.get("title") or meta.get("display_name") or "").strip()
+        desc = str(meta.get("description") or "")
+        entry = str(meta.get("entry") or "").strip()
+        raw_req = str(meta.get("requires") or "").strip()
+        requires = [r.strip() for r in re.split(r"[\s,，]+", raw_req) if r.strip()]
+        kind = str(meta.get("kind") or ("domain" if requires else "tool")).strip().lower()
+        default_confirm = bool(meta.get("confirm", True))
+        eager = bool(meta.get("eager", False))
+        cmd_raw = str(meta.get("command") or "").strip()
+        cmd_meta: SkillCommandMeta | None = None
+        if cmd_raw.startswith("/"):
+            raw_ro = str(meta.get("command_readonly") or "").strip()
+            ro_subs: tuple[str, ...] = ()
+            if raw_ro:
+                ro_subs = tuple(
+                    "" if tok in ("*", "default", '""') else tok.lower()
+                    for tok in (p.strip() for p in raw_ro.split(","))
+                    if tok
+                )
+            cmd_meta = SkillCommandMeta(
+                name=cmd_raw.lower(),
+                description=str(meta.get("command_desc") or desc),
+                skill_name=name,
+                takes_arg=bool(meta.get("command_takes_arg", False)),
+                desc_key=str(meta.get("command_desc_key") or "").strip(),
+                readonly_subcommands=ro_subs,
+            )
+
+        item = SkillMeta(
+            name=name,
+            title=title,
+            description=desc,
+            path=child,
+            skill_md_path=skill_md,
+            entry=entry,
+            kind=kind,
+            requires=requires,
+            default_confirm=default_confirm,
+            eager=eager,
+            command=cmd_meta,
+        )
+        if name in self._skill_map:
+            self.skills = [s for s in self.skills if s.name != name]
+        self.skills.append(item)
+        self._skill_map[name] = item
+        return item
+
     def discover(self) -> None:
         with self._lock:
             self.skills.clear()
@@ -206,62 +266,7 @@ class SkillRegistry:
                 if not base_dir.is_dir():
                     continue
                 for child in sorted(base_dir.iterdir()):
-                    if not child.is_dir() or child.name.startswith(("_", ".")):
-                        continue
-                    skill_md = child / "SKILL.md"
-                    if not skill_md.is_file():
-                        continue
-
-                    meta, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
-                    if meta.get("enabled") is False:
-                        continue
-
-                    name = str(meta.get("name") or child.name)
-                    title = str(meta.get("title") or meta.get("display_name") or "").strip()
-                    desc = str(meta.get("description") or "")
-                    entry = str(meta.get("entry") or "").strip()
-                    raw_req = str(meta.get("requires") or "").strip()
-                    requires = [r.strip() for r in re.split(r"[\s,，]+", raw_req) if r.strip()]
-                    kind = str(meta.get("kind") or ("domain" if requires else "tool")).strip().lower()
-                    default_confirm = bool(meta.get("confirm", True))
-                    eager = bool(meta.get("eager", False))
-                    cmd_raw = str(meta.get("command") or "").strip()
-                    cmd_meta: SkillCommandMeta | None = None
-                    if cmd_raw.startswith("/"):
-                        raw_ro = str(meta.get("command_readonly") or "").strip()
-                        ro_subs: tuple[str, ...] = ()
-                        if raw_ro:
-                            ro_subs = tuple(
-                                "" if tok in ("*", "default", '""') else tok.lower()
-                                for tok in (p.strip() for p in raw_ro.split(","))
-                                if tok
-                            )
-                        cmd_meta = SkillCommandMeta(
-                            name=cmd_raw.lower(),
-                            description=str(meta.get("command_desc") or desc),
-                            skill_name=name,
-                            takes_arg=bool(meta.get("command_takes_arg", False)),
-                            desc_key=str(meta.get("command_desc_key") or "").strip(),
-                            readonly_subcommands=ro_subs,
-                        )
-
-                    item = SkillMeta(
-                        name=name,
-                        title=title,
-                        description=desc,
-                        path=child,
-                        skill_md_path=skill_md,
-                        entry=entry,
-                        kind=kind,
-                        requires=requires,
-                        default_confirm=default_confirm,
-                        eager=eager,
-                        command=cmd_meta,
-                    )
-                    if name in self._skill_map:
-                        self.skills = [s for s in self.skills if s.name != name]
-                    self.skills.append(item)
-                    self._skill_map[name] = item
+                    self._register_skill_dir_unlocked(child)
 
             if not self._explicit_dir:
                 for p in _DEFAULT_SKILL_PROVIDERS.values():
@@ -483,6 +488,12 @@ class SkillRegistry:
 
     def _activate_locked(self, skill_name: str, _visited: set[str] | None = None) -> dict[str, Any]:
         skill = self._skill_map.get(skill_name)
+        if skill is None and not self._explicit_dir:
+            # Incrementally register a newly installed `.lai/skills/<name>` without resetting active tools
+            local_dir = get_workspace_dir() / "skills" / skill_name
+            if (local_dir / "SKILL.md").is_file():
+                self._register_skill_dir_unlocked(local_dir)
+                skill = self._skill_map.get(skill_name)
         if skill is None:
             available = [s.name for s in self.skills]
             return {"error": f"未找到名为 `{skill_name}` 的 Skill。可用列表: {available}"}
