@@ -36,8 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["serve", "start", "stop", "status", "logs"],
         help="Action: serve (foreground, default), start (background daemon), stop, status, logs",
     )
-    parser.add_argument("-s", "--session", default=os.getenv("LAI_SESSION", "lai"), help="Colab session name")
-    parser.add_argument("--remote-dir", default="/content/lai", help="Remote Colab scripts directory")
+    parser.add_argument("-s", "--session", default=os.getenv("LAI_SESSION", "lai"), help="Shared runtime/daemon session name")
+    parser.add_argument("--remote-dir", default="/content/lai", help="Remote runtime scripts directory (for SSH backends)")
     parser.add_argument("--no-think", action="store_true", help="Disable thinking mode for chat replies")
     parser.add_argument("--lang", default=os.getenv("LAI_LANG", "zh"), help="UI language (en or zh)")
     return parser

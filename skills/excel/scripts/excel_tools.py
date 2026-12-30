@@ -199,12 +199,26 @@ def excel_export_sql(
     max_rows: int = 10000,
 ) -> dict[str, Any]:
     """Run a read-only SQL query locally and export directly to `.lai/exports/` (rows never leave localhost)."""
-    from core.db import connect_db, get_db_url, validate_readonly_sql
+    from core.db import DatabaseConfigError, connect_db, get_db_url, validate_readonly_sql
 
     safe_sql = validate_readonly_sql(sql)
     safe_limit = max(1, min(int(max_rows or 10000), 50000))
 
-    db_url = get_db_url(conn)
+    try:
+        db_url = get_db_url(conn)
+    except DatabaseConfigError as exc:
+        if exc.code == "alias_not_found":
+            raise RuntimeError(
+                f"未找到名为 `{exc.alias}` 的本地数据库连接。当前可用别名: {exc.available}。"
+                "请先调用 `load_skill('credentials')` 后调用 `cred_request_add` 引导用户在本地录入。"
+            ) from exc
+        if exc.code == "multiple_aliases":
+            raise RuntimeError(
+                f"本地保存了多个数据库连接 {exc.available}，请用 `ask_user` 让用户选择目标库后传入 `conn` 参数。"
+            ) from exc
+        raise RuntimeError(
+            "本地尚未配置任何数据库连接，请先调用 `load_skill('credentials')` 后调用 `cred_request_add` 录入。"
+        ) from exc
     kind, db_conn = connect_db(db_url)
     try:
         cur = db_conn.cursor()

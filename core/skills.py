@@ -9,9 +9,10 @@ import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 from core.i18n import t
+from core.prompts import prompt
 from core.workspace import get_workspace_dir
 from core.workspace import PROJECT_ROOT
 
@@ -118,7 +119,7 @@ class SkillMeta:
     name: str
     description: str
     path: Path
-    skill_md_path: Path
+    skill_md_path: Path | None = None
     title: str = ""
     entry: str = ""
     kind: str = "tool"
@@ -130,6 +131,8 @@ class SkillMeta:
     instructions: str = ""
     tools: list[ToolSpec] = field(default_factory=list)
     command_handlers: dict[str, Callable[..., Any]] = field(default_factory=dict)
+    loader: Callable[[SkillMeta], tuple[str, list[ToolSpec]]] | None = None
+    provider_ns: str = ""
 
     @property
     def display_name(self) -> str:
@@ -137,10 +140,32 @@ class SkillMeta:
         return self.title or self.name
 
 
+class SkillProvider(Protocol):
+    """Plugin interface for dynamically supplying virtual skills (e.g. external MCP servers)."""
+
+    namespace: str
+
+    def discover(self) -> list[SkillMeta]:
+        ...
+
+
+_DEFAULT_SKILL_PROVIDERS: dict[str, SkillProvider] = {}
+
+
+def register_default_skill_provider(provider: SkillProvider) -> None:
+    """Register a dynamic SkillProvider used by default SkillRegistry instances."""
+    _DEFAULT_SKILL_PROVIDERS[provider.namespace] = provider
+
+
 class SkillRegistry:
     """Progressive Skill registry: discovers metadata at startup and loads scripts lazily."""
 
-    def __init__(self, skills_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        skills_dir: Path | None = None,
+        *,
+        providers: list[SkillProvider] | None = None,
+    ) -> None:
         self._explicit_dir = skills_dir is not None
         self.skills_dir = skills_dir if skills_dir is not None else (PROJECT_ROOT / "skills")
         self._lock = threading.RLock()
@@ -148,6 +173,12 @@ class SkillRegistry:
         self._skill_map: dict[str, SkillMeta] = {}
         self._active_tools: dict[str, ToolSpec] = {}
         self._module_cache: dict[str, Any] = {}
+        self._providers: dict[str, SkillProvider] = {}
+        if providers is not None:
+            for p in providers:
+                self._providers[p.namespace] = p
+        elif not self._explicit_dir:
+            self._providers.update(_DEFAULT_SKILL_PROVIDERS)
         self._ui: Any = None
         self.discover()
 
@@ -232,7 +263,41 @@ class SkillRegistry:
                     self.skills.append(item)
                     self._skill_map[name] = item
 
+            if not self._explicit_dir:
+                for p in _DEFAULT_SKILL_PROVIDERS.values():
+                    self._providers.setdefault(p.namespace, p)
+            for provider in self._providers.values():
+                self._load_provider_skills_unlocked(provider)
             self._activate_eager_skills()
+
+    def _load_provider_skills_unlocked(self, provider: SkillProvider) -> None:
+        for meta in provider.discover():
+            meta.provider_ns = provider.namespace
+            if meta.name in self._skill_map:
+                self.skills = [s for s in self.skills if s.name != meta.name]
+            self.skills.append(meta)
+            self._skill_map[meta.name] = meta
+
+    def register_provider(self, provider: SkillProvider) -> None:
+        """Attach a dynamic SkillProvider and load its virtual skills."""
+        with self._lock:
+            self._providers[provider.namespace] = provider
+            self.refresh_provider(provider.namespace)
+
+    def refresh_provider(self, namespace: str) -> None:
+        """Reload all virtual skills belonging to `namespace` without disturbing disk skills."""
+        with self._lock:
+            if namespace not in self._providers and namespace in _DEFAULT_SKILL_PROVIDERS:
+                self._providers[namespace] = _DEFAULT_SKILL_PROVIDERS[namespace]
+            for sk in list(self.skills):
+                if sk.provider_ns == namespace:
+                    for tool in sk.tools:
+                        self._active_tools.pop(tool.name, None)
+                    self._skill_map.pop(sk.name, None)
+            self.skills = [s for s in self.skills if s.provider_ns != namespace]
+            provider = self._providers.get(namespace)
+            if provider is not None:
+                self._load_provider_skills_unlocked(provider)
 
     def _activate_eager_skills(self) -> None:
         """Pre-activate lightweight skills declared with `eager: true` so tools are ready immediately."""
@@ -250,7 +315,41 @@ class SkillRegistry:
                 sk.activated = False
                 sk.instructions = ""
                 sk.tools.clear()
+            if not self._explicit_dir:
+                for p in _DEFAULT_SKILL_PROVIDERS.values():
+                    self._providers.setdefault(p.namespace, p)
+            for provider in self._providers.values():
+                self._load_provider_skills_unlocked(provider)
             self._activate_eager_skills()
+
+    def _load_provider_skills_unlocked(self, provider: SkillProvider) -> None:
+        for meta in provider.discover():
+            meta.provider_ns = provider.namespace
+            if meta.name in self._skill_map:
+                self.skills = [s for s in self.skills if s.name != meta.name]
+            self.skills.append(meta)
+            self._skill_map[meta.name] = meta
+
+    def register_provider(self, provider: SkillProvider) -> None:
+        """Attach a dynamic SkillProvider and load its virtual skills."""
+        with self._lock:
+            self._providers[provider.namespace] = provider
+            self.refresh_provider(provider.namespace)
+
+    def refresh_provider(self, namespace: str) -> None:
+        """Reload all virtual skills belonging to `namespace` without disturbing disk skills."""
+        with self._lock:
+            if namespace not in self._providers and namespace in _DEFAULT_SKILL_PROVIDERS:
+                self._providers[namespace] = _DEFAULT_SKILL_PROVIDERS[namespace]
+            for sk in list(self.skills):
+                if sk.provider_ns == namespace:
+                    for tool in sk.tools:
+                        self._active_tools.pop(tool.name, None)
+                    self._skill_map.pop(sk.name, None)
+            self.skills = [s for s in self.skills if s.provider_ns != namespace]
+            provider = self._providers.get(namespace)
+            if provider is not None:
+                self._load_provider_skills_unlocked(provider)
 
     def snapshot_skills(self) -> list[tuple[SkillMeta, bool, list[ToolSpec]]]:
         """Return a thread-safe snapshot of `(skill, is_active, tools)` for display."""
@@ -357,6 +456,17 @@ class SkillRegistry:
     def _activate_single(self, skill: SkillMeta) -> None:
         with self._lock:
             if skill.activated:
+                return
+            if skill.loader is not None:
+                instructions, tools = skill.loader(skill)
+                skill.instructions = instructions
+                skill.tools = tools
+                for tool in skill.tools:
+                    self._active_tools[tool.name] = tool
+                skill.activated = True
+                return
+            if skill.skill_md_path is None:
+                skill.activated = True
                 return
             _, body = _parse_frontmatter(skill.skill_md_path.read_text(encoding="utf-8"))
             skill.instructions = body
@@ -473,21 +583,18 @@ class SkillRegistry:
     def _meta_ask_user_tool(self) -> ToolSpec:
         return ToolSpec(
             name="ask_user",
-            description=(
-                "当需要用户做选择或补充自由文本信息时调用，通过当前前端（终端/TUI/WebUI）弹出选择框或输入框。"
-                "若只需用户自由输入（如名称、关键词、路径），请省略 options 或传空数组 []，前端会自动弹出纯输入框，严禁编造“输入xxx”之类的假选项。"
-            ),
+            description=prompt("skills.ask_user.desc"),
             parameters={
                 "type": "object",
                 "properties": {
                     "question": {
                         "type": "string",
-                        "description": "简洁明确的问题（如：请选择数据来源 / 请输入新的助手名称）",
+                        "description": prompt("skills.ask_user.question_desc"),
                     },
                     "options": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "可选：2~5 个简短清晰的预设选项（不要加序号，也不要加“其他”或“输入xxx”等假选项；若需用户自由输入请省略或传 []）",
+                        "description": prompt("skills.ask_user.options_desc"),
                     },
                 },
                 "required": ["question"],
@@ -503,13 +610,13 @@ class SkillRegistry:
         names = [s.name for s in self.skills]
         return ToolSpec(
             name="load_skill",
-            description="按需动态加载指定 Skill 的完整操作说明与本地工具。调用后该 Skill 及其依赖的工具会在下一步立即可用。",
+            description=prompt("skills.load_skill.desc"),
             parameters={
                 "type": "object",
                 "properties": {
                     "skill_name": {
                         "type": "string",
-                        "description": f"要加载的 Skill 名称，可选值: {', '.join(names)}",
+                        "description": prompt("skills.load_skill.name_desc", names=", ".join(names)),
                         "enum": names,
                     }
                 },
@@ -579,17 +686,17 @@ class SkillRegistry:
         base_skills = [s for s in skills_snapshot if s.kind != "domain"]
 
         lines = [
-            "\n\n---\n## 交互与本地技能调度原则",
-            "1. **优先匹配领域业务技能（区分附件与查库）**：若用户本轮已附加本地文档/图片，优先直接基于附件内容回答，不要误加载无关的外部技能；若用户意图明确匹配下方「领域业务技能」，第一步直接调用 `load_skill` 加载并严格按其内部约定执行。",
-            "2. **按需加载与克制提问**：能通过技能或工具自行查明的信息不要反问用户；仅在确实缺少必要上下文或存在歧义决策时，调用 `ask_user` 提供选项。若工具因环境错误失败或用户拒绝/取消，立即停止重试并结束本轮。当 `ask_user` 返回 `mode: 'free_text_instruction'` 时，按用户的自由输入灵活继续推进。",
-            "3. **严禁口头假装已执行**：凡涉及发消息、建定时提醒、记待办、写文件等动作，**必须真实调用对应工具并看到返回结果**后才能回复「已发送/已安排/已保存」。若目标工具尚未出现在当前工具列表中，必须先调用 `load_skill(skill_name=\"...\")` 解锁，绝不可跳过工具直接口头答应。",
+            prompt("skills.routing_header"),
+            prompt("skills.routing_rule_1"),
+            prompt("skills.routing_rule_2"),
+            prompt("skills.routing_rule_3"),
         ]
         if domain_skills:
-            lines.append("\n### 领域业务技能（命中对应场景时优先第一步加载）")
+            lines.append(prompt("skills.domain_section"))
             for sk in domain_skills:
                 lines.append(f"- `{sk.name}`: {sk.description}")
         if base_skills:
-            lines.append("\n### 基础能力技能（无匹配领域技能时按需加载）")
+            lines.append(prompt("skills.base_section"))
             for sk in base_skills:
                 lines.append(f"- `{sk.name}`: {sk.description}")
         return "\n".join(lines)

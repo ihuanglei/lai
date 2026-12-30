@@ -509,6 +509,11 @@ class ColabBackend(InferenceBackend):
     ) -> str:
         return self._pipe.request_status(progress_runner=progress_runner)
 
+    def format_status_panel(self, backend_output: str, daemon_lines: list[str]) -> str:
+        """Show local shared pipe & daemon services above remote Colab GPU output."""
+        parts = [p for p in ("\n".join(daemon_lines).strip(), backend_output.strip()) if p]
+        return "\n\n".join(parts)
+
     def close(self) -> None:
         self._pipe.close()
 

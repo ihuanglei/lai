@@ -15,6 +15,7 @@ from textual.widgets.option_list import Option
 
 from core.commands import commands
 from core.i18n import t
+from ui.tui.theme import ACCENT, GREEN, RED, YELLOW
 from ui.tui.widgets import ChatComposer, append_input_history, format_tool_payload, load_input_history
 
 if TYPE_CHECKING:
@@ -44,30 +45,30 @@ class ConnBadgeSpec:
 CONN_BADGE_SPECS: dict[ConnState, ConnBadgeSpec] = {
     ConnState.CONNECTED: ConnBadgeSpec(
         lambda name: t("app.conn_connected", name=name),
-        "#9ece6a",
+        GREEN,
         lambda: t("hero.model_offline"),
     ),
     ConnState.CONNECTING: ConnBadgeSpec(
         lambda name: t("app.conn_connecting", name=name),
-        "#e0af68",
+        YELLOW,
         lambda: t("hero.model_pending"),
     ),
     ConnState.UNCONFIGURED: ConnBadgeSpec(
         lambda name: f"○ {name}",
-        "#e0af68",
+        YELLOW,
         lambda: t("hero.no_model_hint"),
     ),
     ConnState.OFFLINE: ConnBadgeSpec(
         lambda name: t("app.conn_offline", name=name),
-        "#f7768e",
+        RED,
         lambda: t("hero.model_offline"),
     ),
 }
 
 CONTEXT_GAUGE_THRESHOLDS: tuple[tuple[int, str], ...] = (
-    (80, "#f7768e"),
-    (60, "#e0af68"),
-    (0, "#7aa2f7"),
+    (80, RED),
+    (60, YELLOW),
+    (0, ACCENT),
 )
 
 
@@ -276,7 +277,7 @@ class ComposerController:
         for cmd, desc in matches:
             suggest.add_option(
                 Option(
-                    f"[bold #7aa2f7]{cmd.strip():<{col_w}}[/bold #7aa2f7]  [dim]{rich_escape(desc)}[/dim]"
+                    f"[bold {ACCENT}]{cmd.strip():<{col_w}}[/bold {ACCENT}]  [dim]{rich_escape(desc)}[/dim]"
                 )
             )
         suggest.highlighted = 0

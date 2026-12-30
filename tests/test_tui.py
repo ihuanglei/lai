@@ -317,6 +317,28 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
         _, loaded = load_input_history()
         self.assertEqual(loaded[-1], "line 1\n# heading\nline 3")
 
+    async def test_markdown_table_wraps_full_cjk_text_without_truncation(self) -> None:
+        md_table = (
+            "| 阶段 | 表现 | 实际逻辑 |\n"
+            "| --- | --- | --- |\n"
+            "| 《生化危机1》 | 封死蜂巢、杀掉全部员工 | 执行隔离协议 |\n"
+            "| 《启示录》 | 开始向爱丽丝传递情报、给她开绿灯 | 权限冲突转而合作 |\n"
+        )
+        app = self._make_zero_skill_app()
+        async with app.run_test(size=(90, 24)) as pilot:
+            await pilot.pause(0.05)
+            handle = await app.begin_assistant_stream(expand_think=False, raw_mode=False, assistant_name="LAI")
+            app.update_stream_answer(handle, md_table, raw_mode=False)
+            await pilot.pause(0.1)
+
+            rendered = "\n".join(
+                "".join(seg.text for seg in strip)
+                for strip in app.screen._compositor.render_strips(app.screen.size)
+            )
+            self.assertNotIn("…", rendered)
+            for snippet in ("封死蜂巢", "全部员", "开始向爱丽丝", "给她开绿灯", "权限冲突转而合作"):
+                self.assertIn(snippet, rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

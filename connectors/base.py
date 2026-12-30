@@ -21,6 +21,7 @@ from core.events import (
     ErrorEvent,
     ExportReadyEvent,
     InfoEvent,
+    ModelChangedEvent,
     PanelEvent,
     ThinkingEvent,
     WarningEvent,
@@ -183,6 +184,7 @@ class ChannelUIAdapter(UIAdapter):
         self.reply_to_id = reply_to_id
         self.notices: list[str] = []
         self.exported_files: list[Path] = []
+        self.backend_changed: bool = False
 
     def on_event(self, event: Any) -> None:
         if isinstance(event, InfoEvent):
@@ -202,6 +204,8 @@ class ChannelUIAdapter(UIAdapter):
         elif isinstance(event, ThinkingEvent):
             title = strip_rich_markup(event.title).strip()
             self.notices.append(f"**{title}**\n{event.content.strip()}")
+        elif isinstance(event, ModelChangedEvent):
+            self.backend_changed = True
         elif isinstance(event, ExportReadyEvent):
             self.exported_files.append(event.file_path)
             if self.callbacks.send_file is not None:
@@ -519,7 +523,7 @@ class ChannelBridge:
                 if text.startswith("/"):
                     handled, _ = commands.dispatch(session, ui, text)
                     # Keep connector chats following the global active model and daemon pipe proxy
-                    if text.split(None, 1)[0].lower() in ("/model", "/colab"):
+                    if ui.backend_changed:
                         with self._sessions_lock:
                             session.model_profile = ""
                             self._session_models.pop(msg.chat_id, None)

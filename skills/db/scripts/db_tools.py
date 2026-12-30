@@ -12,12 +12,32 @@ from typing import Any
 
 from core.db import (
     ALLOWED_PREFIXES,
+    DatabaseConfigError,
     FORBIDDEN_WORDS_RE,
     connect_db,
-    get_db_url,
+    get_db_url as _core_get_db_url,
     test_db_connection,
     validate_readonly_sql,
 )
+
+
+def get_db_url(conn: str = "") -> str:
+    """Resolve DB URL and enrich structured core errors with skill-specific guidance."""
+    try:
+        return _core_get_db_url(conn)
+    except DatabaseConfigError as exc:
+        if exc.code == "alias_not_found":
+            raise RuntimeError(
+                f"未找到名为 `{exc.alias}` 的本地数据库连接。当前可用别名: {exc.available}。"
+                "请先调用 `load_skill('credentials')` 后调用 `cred_request_add` 引导用户在本地直接录入该连接。"
+            ) from exc
+        if exc.code == "multiple_aliases":
+            raise RuntimeError(
+                f"本地保存了多个数据库连接 {exc.available}，请用 `ask_user` 让用户选择目标库后，传入 `conn` 参数调用。"
+            ) from exc
+        raise RuntimeError(
+            "本地尚未配置任何数据库连接。请不要让用户手动敲命令，直接调用 `load_skill('credentials')` 后调用 `cred_request_add` 让本地终端接管录入。"
+        ) from exc
 
 
 def _run_fetch(sql: str, max_rows: int = 50, conn_alias: str = "") -> dict[str, Any]:

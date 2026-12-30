@@ -29,6 +29,8 @@ from core.events import (
 )
 from core.i18n import t
 from core.logging import append_daily_log
+from core.memory import MemoryStore, default_memory_store
+from core.prompts import prompt
 from core.protocols import UIAdapter
 from core.session import ChatSession
 
@@ -76,6 +78,7 @@ class TurnContext:
     last_error: str = ""
     tool_events: list[str] = field(default_factory=list)
     thoughts: list[str] = field(default_factory=list)
+    ephemeral_context: list[str] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -304,7 +307,7 @@ class ExportHook(LoopHook):
                             "filename": parsed.get("filename", exp_path.name),
                             "columns": parsed.get("columns", []),
                             "row_count": parsed.get("row_count", 0),
-                            "note": "前端已展示打开/下载操作，回复用户时只需提及文件名与导出行数，不要输出本地路径。",
+                            "note": prompt("hooks.export_note"),
                         },
                         ensure_ascii=False,
                     )
@@ -384,9 +387,48 @@ class PersistenceHook(LoopHook):
                 pass
 
 
+class MemoryRecallHook(LoopHook):
+    """Automatically recall high-relevance unpinned long-term memories for the current turn."""
+
+    def __init__(
+        self,
+        limit: int = 4,
+        min_score: float = 1.2,
+        *,
+        store: MemoryStore | None = None,
+    ) -> None:
+        self.limit = max(1, int(limit))
+        self.min_score = float(min_score)
+        self._store = store if store is not None else default_memory_store
+
+    def on_turn_start(self, ctx: TurnContext) -> None:
+        query = str(ctx.user_input or "").strip()
+        if not query:
+            return
+        try:
+            hits = self._store.recall_for_prompt(
+                query,
+                limit=self.limit,
+                min_score=self.min_score,
+            )
+        except Exception:
+            return
+        if not hits:
+            return
+        lines = [
+            "## Recalled Long-Term Memory (auto-retrieved for this turn)",
+            "Use these relevant cross-session memories naturally if applicable:",
+        ]
+        for h in hits:
+            tag_str = f" [{', '.join(h.tags)}]" if h.tags else ""
+            lines.append(f"- ({h.id}, {h.category}{tag_str}) {h.content}")
+        ctx.ephemeral_context.append("\n".join(lines))
+
+
 def default_hooks(*, interactive: bool = True, step_checkpoint: int = STEP_CHECKPOINT) -> list[LoopHook]:
     """Build the standard hook stack for an interactive or headless AgentEngine."""
     hooks: list[LoopHook] = [
+        MemoryRecallHook(),
         CompactionHook(),
         TransientRetryHook(),
         EmptyResponseRecoveryHook(),

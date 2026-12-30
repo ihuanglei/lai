@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from core.fs import atomic_write_json, file_lock
+from core.i18n import t
 from core.logging import append_error_log
 from core.workspace import get_workspace_dir
 
@@ -386,9 +387,9 @@ class SchedulerService:
             if self._agent_runner is None:
                 raise RuntimeError("No agent runner registered in scheduler service.")
             answer = self._agent_runner(message)
-            outbound = answer.strip() or f"⏰ 定时任务执行完成：{task.get('label') or message}"
+            outbound = answer.strip() or t("scheduler.agent_done_fallback", label=task.get("label") or message)
         else:
-            outbound = f"⏰ **定时提醒**\n\n{message}"
+            outbound = t("scheduler.reminder_body", message=message)
 
         if self._sender is None:
             raise RuntimeError("No chat connector sender registered in daemon.")

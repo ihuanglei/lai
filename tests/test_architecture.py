@@ -193,6 +193,19 @@ class ArchitectureTest(unittest.TestCase):
                     if doc:
                         self.assertIsNone(CJK_RE.search(doc), f"CJK docstring in {rel}")
 
+    def test_prompt_templates_exist_and_have_no_unused_or_missing_keys(self) -> None:
+        from core.prompts import load_prompts
+
+        prompts = load_prompts()
+        used: set[str] = set()
+        pat = re.compile(r'\bprompt\(\s*["\']([a-zA-Z0-9_.-]+)["\']')
+        for path in _iter_project_py_files():
+            if path.relative_to(PROJECT_ROOT).parts[0] == "tests":
+                continue
+            used.update(pat.findall(path.read_text(encoding="utf-8", errors="replace")))
+        self.assertEqual(used - set(prompts.keys()), set(), "Missing prompt template keys")
+        self.assertEqual(set(prompts.keys()) - used, set(), "Unused prompt template keys")
+
 
 if __name__ == "__main__":
     unittest.main()

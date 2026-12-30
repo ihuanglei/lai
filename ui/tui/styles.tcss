@@ -204,6 +204,19 @@ Screen {
     color: $text-muted;
 }
 
+/* Wrap Markdown table cells instead of truncating with ellipsis + broken CJK tooltip */
+MarkdownTableContent > .cell,
+MarkdownTableContent > .header {
+    text-overflow: fold;
+    text-wrap: wrap;
+    height: auto;
+}
+
+/* Suppress Textual's hover Tooltip (official 8.2.8 compositor slices CJK wide chars over grids) */
+Tooltip {
+    visibility: hidden;
+}
+
 .assistant-raw {
     width: 100%;
     padding: 0 2;

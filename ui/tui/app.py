@@ -42,6 +42,7 @@ from ui.tui.controllers import (
     resolve_gauge_style,
 )
 from ui.tui.modals import ConfirmExitModal
+from ui.tui.theme import ACCENT, CYAN, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY
 from ui.tui.widgets import (
     ChatComposer,
     ExportCardWidget,
@@ -54,10 +55,10 @@ register_connector_commands(commands)
 
 _HERO_MASCOT = "\n".join(
     [
-        "[#7aa2f7]     ▄▀████▄[/]",
-        "[#7aa2f7]▄   ▄████▀▀▀[/]",
-        "[#7aa2f7]██▄█████▀▀  [/]",
-        "[#7aa2f7] ▀█▀ ▀█     [/]",
+        f"[{ACCENT}]     ▄▀████▄[/]",
+        f"[{ACCENT}]▄   ▄████▀▀▀[/]",
+        f"[{ACCENT}]██▄█████▀▀  [/]",
+        f"[{ACCENT}] ▀█▀ ▀█     [/]",
     ]
 )
 
@@ -302,10 +303,10 @@ class LaiTuiApp(App[None]):
 
         return "\n".join(
             [
-                f"[bold #7aa2f7]LAI {__version__}[/bold #7aa2f7]",
-                f"[#a9b1d6]{rich_escape(session_tag)}[/#a9b1d6]",
-                f"[#828bb8]{rich_escape(model_line)}[/#828bb8]",
-                f"[#5c658a]{rich_escape(_compact_cwd())}[/#5c658a]",
+                f"[bold {ACCENT}]LAI {__version__}[/bold {ACCENT}]",
+                f"[{TEXT_PRIMARY}]{rich_escape(session_tag)}[/{TEXT_PRIMARY}]",
+                f"[{TEXT_MUTED}]{rich_escape(model_line)}[/{TEXT_MUTED}]",
+                f"[{TEXT_DIM}]{rich_escape(_compact_cwd())}[/{TEXT_DIM}]",
             ]
         )
 
@@ -338,7 +339,7 @@ class LaiTuiApp(App[None]):
             bar.styles.display = "none"
             bar.update("")
             return
-        badges = "  ·  ".join(f"[bold #7dcfff]{rich_escape(a.badge)}[/bold #7dcfff]" for a in atts)
+        badges = "  ·  ".join(f"[bold {CYAN}]{rich_escape(a.badge)}[/bold {CYAN}]" for a in atts)
         hint = rich_escape(t("attach.bar_hint"))
         bar.update(f"📎 {badges}   [dim]({hint})[/dim]")
         bar.styles.display = "block"
@@ -605,12 +606,12 @@ class LaiTuiApp(App[None]):
             scroll.mount(Rule(line_style="dashed", classes="turn-rule"))
         self._turn_count += 1
         msg = Text()
-        msg.append("❯ ", style="bold #7aa2f7")
+        msg.append("❯ ", style=f"bold {ACCENT}")
         if attachment_tags:
             for idx, tag in enumerate(attachment_tags):
                 if idx > 0:
                     msg.append(" ")
-                msg.append(tag, style="bold #7dcfff")
+                msg.append(tag, style=f"bold {CYAN}")
             if text:
                 msg.append(" ")
         if text:

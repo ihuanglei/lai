@@ -26,6 +26,7 @@ from core.hooks import (
 )
 from core.i18n import t
 from core.logging import append_error_log
+from core.prompts import prompt
 from core.protocols import UIAdapter
 from core.session import ChatSession
 
@@ -72,12 +73,28 @@ class AgentEngine:
         self.session.abort_active_stream()
         return not already
 
+    def _build_request_messages(
+        self, ephemeral_context: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        if not ephemeral_context:
+            return self.session.messages
+        extra = "\n\n---\n" + "\n\n".join(ephemeral_context)
+        msgs = list(self.session.messages)
+        if msgs and msgs[0].get("role") == "system":
+            sys_msg = dict(msgs[0])
+            sys_msg["content"] = str(sys_msg.get("content", "")) + extra
+            msgs[0] = sys_msg
+        else:
+            msgs.insert(0, {"role": "system", "content": extra.lstrip("-\n ")})
+        return msgs
+
     def _call_remote_once(
         self,
         tools: list[dict[str, Any]] | None,
         *,
         think_override: bool | None = None,
         cancel_event: threading.Event | None = None,
+        ephemeral_context: list[str] | None = None,
     ) -> StepResponse:
         """Execute a single remote LLM stream call and return a normalized `StepResponse`."""
         if cancel_event is not None and cancel_event.is_set():
@@ -88,7 +105,7 @@ class AgentEngine:
         pipe = self.session.get_pipe()
         payload: dict[str, Any] = {
             "cmd": "chat",
-            "messages": self.session.messages,
+            "messages": self._build_request_messages(ephemeral_context),
             "think": self.session.think if think_override is None else think_override,
             "temperature": self.session.temperature,
             "max_tokens": self.session.max_tokens,
@@ -163,6 +180,7 @@ class AgentEngine:
                 tools,
                 think_override=think_override,
                 cancel_event=ctx.cancel_event,
+                ephemeral_context=ctx.ephemeral_context,
             )
             if resp.ok:
                 return resp
@@ -241,9 +259,8 @@ class AgentEngine:
         content_parts: list[str] = []
         for fa in file_atts:
             content_parts.append(
-                f"【用户附加的本地文本文件：`{fa.name}`】\n"
-                "（请直接基于下方文件内容回答用户的请求，不要误加载无关的外部技能。）\n\n"
-                f"```\n{fa.text_content}\n```"
+                prompt("engine.attachment_header", name=fa.name)
+                + f"```\n{fa.text_content}\n```"
             )
         prompt_text = user_input.strip()
         if not prompt_text and image_atts:
@@ -364,11 +381,7 @@ class AgentEngine:
         """Request one final tool-free wrap-up summary after the user chooses Summarize."""
         wrapup_msg = {
             "role": "user",
-            "content": (
-                "【系统提示】用户要求先停止继续调用工具。当前已禁用工具，"
-                "请不要再尝试调用工具或输出任何 `<tool_call>` 标签；"
-                "请直接根据上面已查到的信息，向用户简洁总结目前进展与结果。"
-            ),
+            "content": prompt("engine.wrapup_prompt"),
         }
         self.session.messages.append(wrapup_msg)
         try:

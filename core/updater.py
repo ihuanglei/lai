@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from core import get_version
+from core.i18n import t
 from core.workspace import PROJECT_ROOT
 
 
@@ -224,7 +225,7 @@ def _cli_main() -> int:
         elif res.get("deps_error"):
             print(f"[lai] Warning: failed to update .venv dependencies: {res['deps_error']}", file=sys.stderr)
         if res.get("remote_changed"):
-            print("[lai] Remote Colab scripts changed; run `./lai.sh sync` to sync Colab.")
+            print(f"[lai] {t('cmd.update.remote_sync_hint')}")
         return 0
     return 0
 

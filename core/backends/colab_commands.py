@@ -115,6 +115,7 @@ def _colab_stop(session: ChatSession, ui: UIAdapter) -> None:
     if not ok:
         ui.on_event(ErrorEvent(err_msg))
         return
+    ui.on_event(ModelChangedEvent(model_id=session.active_model_profile))
     ui.on_event(InfoEvent(t("cmd.stop.done", session=session.session)))
 
 

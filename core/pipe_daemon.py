@@ -262,7 +262,7 @@ class _LockedPipeProxy:
 
     @property
     def provider(self) -> str:
-        return str(getattr(self._pipe, "provider", "colab"))
+        return str(getattr(self._pipe, "provider", "local"))
 
     @property
     def profile_name(self) -> str:
@@ -293,7 +293,7 @@ class _LockedPipeProxy:
     def display_label(self, *, connected: bool = False) -> str:
         if hasattr(self._pipe, "display_label"):
             return str(self._pipe.display_label(connected=connected))
-        return f"Colab ({getattr(self._pipe, 'session', 'lai')})"
+        return self.profile_name
 
     def display_model(self, *, connected: bool = False) -> str:
         if hasattr(self._pipe, "display_model"):
@@ -1085,7 +1085,7 @@ def _serve_forever(session: str, remote_dir: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Shared local Colab SSH pipe daemon.")
+    parser = argparse.ArgumentParser(description="Unified local lai-daemon (service supervisor and shared pipe).")
     parser.add_argument("action", choices=["serve", "start", "stop", "status"])
     parser.add_argument("-s", "--session", default=os.getenv("LAI_SESSION", "lai"))
     parser.add_argument("--remote-dir", default="/content/lai")
@@ -1102,7 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
                 connect_remote=True,
                 timeout=args.timeout,
             )
-            print(f"[lai] Shared Colab pipe ready (pid={info['pid']}, model={info.get('model') or '-'})")
+            print(f"[lai] Local lai-daemon ready (pid={info['pid']}, model={info.get('model') or '-'})")
             return 0
         except Exception as exc:
             print(f"[lai] Failed to start shared pipe: {exc}", file=sys.stderr)

@@ -21,6 +21,23 @@ FORBIDDEN_WORDS_RE = re.compile(
 )
 
 
+class DatabaseConfigError(RuntimeError):
+    """Structured error raised when a database alias cannot be resolved."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        alias: str = "",
+        available: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.alias = alias
+        self.available = list(available or [])
+
+
 def get_db_url(conn: str = "") -> str:
     """Resolve a connection alias (or default) to its local database URL."""
     alias = (conn or "").strip()
@@ -31,9 +48,11 @@ def get_db_url(conn: str = "") -> str:
         url = get_secret_url(alias)
         if not url:
             avail = list_db_aliases()
-            raise RuntimeError(
-                f"未找到名为 `{alias}` 的本地数据库连接。当前可用别名: {avail}。"
-                "请先调用 `load_skill('credentials')` 后调用 `cred_request_add` 引导用户在本地直接录入该连接。"
+            raise DatabaseConfigError(
+                "alias_not_found",
+                f"Database alias `{alias}` not found. Available aliases: {avail}.",
+                alias=alias,
+                available=avail,
             )
         return url
 
@@ -47,11 +66,15 @@ def get_db_url(conn: str = "") -> str:
         if only_url:
             return only_url
     if len(avail) > 1:
-        raise RuntimeError(
-            f"本地保存了多个数据库连接 {avail}，请用 `ask_user` 让用户选择目标库后，传入 `conn` 参数调用。"
+        raise DatabaseConfigError(
+            "multiple_aliases",
+            f"Multiple database aliases configured: {avail}. Specify `conn` explicitly.",
+            available=avail,
         )
-    raise RuntimeError(
-        "本地尚未配置任何数据库连接。请不要让用户手动敲命令，直接调用 `load_skill('credentials')` 后调用 `cred_request_add(alias='his', conn_type='mysql')` 让本地终端接管录入。"
+    raise DatabaseConfigError(
+        "no_aliases",
+        "No local database connection configured.",
+        available=[],
     )
 
 

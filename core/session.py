@@ -11,7 +11,7 @@ import shlex
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,6 +37,8 @@ from core.logging import (
     get_error_log_file,
     get_logs_dir,
 )
+from core.memory import default_memory_store, get_memory_store_file
+from core.prompts import prompt
 from core.skills import SkillRegistry
 from core.workspace import get_workspace_dir
 
@@ -146,6 +148,43 @@ def list_saved_sessions(limit: int = 10) -> list[dict[str, Any]]:
             continue
     items.sort(key=lambda it: it["updated_at"], reverse=True)
     return items[: max(1, limit)]
+
+
+def iter_saved_session_turns(*, max_files: int = 20) -> Iterator[tuple[str, str, str]]:
+    """Yield `(session_id, updated_at, turn_chunk)` tuples from saved session JSON files."""
+    sdir = get_workspace_dir() / "sessions"
+    if not sdir.is_dir():
+        return
+    candidates = sorted(
+        (p for p in sdir.glob("*.json") if p.name != "latest.json"),
+        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        reverse=True,
+    )[: max(1, max_files)]
+    for fpath in candidates:
+        try:
+            data = json.loads(fpath.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        sid = str(data.get("session_id") or fpath.stem)
+        updated = str(data.get("updated_at") or "")
+        msgs = data.get("messages") or []
+        pair_buf: list[str] = []
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            text = str(msg.get("content") or "").strip()
+            if not text:
+                continue
+            label = "User" if role == "user" else "Assistant"
+            pair_buf.append(f"{label}: {text[:260]}")
+            if role == "assistant" and pair_buf:
+                yield sid, updated, "\n".join(pair_buf[-2:])
+                pair_buf = []
 
 
 def get_lai_file() -> Path:
@@ -285,7 +324,7 @@ class ChatSession:
     agents_chars: int = 0
     memory_chars: int = 0
     prompt_date: str = ""
-    _profile_mtimes: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    _profile_mtimes: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     model_profile: str = ""
     remote_pipe: InferenceBackend | None = None
     last_exported_file: Path | None = None
@@ -430,11 +469,12 @@ class ChatSession:
             return None
         return max(files, key=lambda p: p.stat().st_mtime)
 
-    def _current_profile_mtimes(self) -> tuple[float, float, float]:
+    def _current_profile_mtimes(self) -> tuple[float, float, float, float]:
         return (
             _file_mtime(get_lai_file()),
             _file_mtime(get_agents_file()),
             _file_mtime(get_memory_file()),
+            _file_mtime(get_memory_store_file()),
         )
 
     def ensure_current_date(self) -> None:
@@ -451,6 +491,8 @@ class ChatSession:
         lai_path, lai_name, lai_body = load_lai_profile()
         agents_path, agents_text = load_agents_rules()
         mem_path, mem_text = load_memory_text()
+        pinned_mem = default_memory_store.format_pinned_block()
+        total_structured_mem = default_memory_store.count()
 
         self.assistant_name = (
             self.assistant_name_override.strip()
@@ -460,30 +502,32 @@ class ChatSession:
         )
         self.lai_chars = len(lai_body)
         self.agents_chars = len(agents_text)
-        self.memory_chars = len(mem_text)
+        self.memory_chars = len(mem_text) + len(pinned_mem)
         self._profile_mtimes = (
             _file_mtime(lai_path),
             _file_mtime(agents_path),
             _file_mtime(mem_path),
+            _file_mtime(get_memory_store_file()),
         )
 
         primary_persona = self.base_system.strip() or lai_body
         parts = [
-            f"你的当前名称是「{self.assistant_name}」（这是助手自己的名字，并非用户的名字）。\n\n{primary_persona}",
-            f"\n\n当前本地日期：{today_desc}（计算今天/昨天/本周/本月及文件命名请以此日期为准）。",
+            prompt("session.identity", name=self.assistant_name, persona=primary_persona),
+            prompt("session.today", today_desc=today_desc),
         ]
         if agents_text:
-            parts.append(
-                "\n\n---\n## Agent 工作守则（来自本地 `.lai/AGENTS.md`）\n\n"
-                f"{agents_text}\n"
-            )
+            parts.append(prompt("session.agents_section", agents_text=agents_text))
         parts.append(self.registry.system_prompt_appendix())
+        mem_sections: list[str] = []
         if mem_text:
-            parts.append(
-                "\n\n---\n## 长期业务记忆（来自本地 `.lai/MEMORY.md`，跨会话持久生效）\n"
-                "以下是用户此前沉淀的业务背景与个人偏好，回答时请自然结合使用：\n\n"
-                f"{mem_text}\n"
-            )
+            mem_sections.append(mem_text)
+        if pinned_mem:
+            mem_sections.append(prompt("session.memory_pinned_header", pinned=pinned_mem))
+        if total_structured_mem > 0:
+            mem_sections.append(prompt("session.memory_store_hint", count=total_structured_mem))
+        if mem_sections:
+            combined_mem = "\n\n".join(mem_sections)
+            parts.append(prompt("session.memory_section", combined_mem=combined_mem))
         return "".join(parts), mem_path, mem_text
 
     def refresh_system_prompt(self, reset_messages: bool = False) -> None:

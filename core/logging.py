@@ -7,6 +7,8 @@ schedulers, connectors, and UIs can write logs without pulling in `core.session`
 from __future__ import annotations
 
 import datetime
+import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from core.fs import file_lock
@@ -86,3 +88,24 @@ def append_daily_log(
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(prefix + "".join(body_parts))
     return log_path
+
+
+def iter_daily_log_entries(*, max_files: int = 14) -> Iterator[tuple[str, str]]:
+    """Yield `(date_stem, entry_block)` tuples from recent daily Markdown logs."""
+    logs_dir = get_workspace_dir() / "logs"
+    if not logs_dir.is_dir():
+        return
+    log_files = sorted(
+        (p for p in logs_dir.glob("????-??-??.md") if p.is_file()),
+        reverse=True,
+    )[: max(1, max_files)]
+    for fpath in log_files:
+        try:
+            raw = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        sections = re.split(r"(?=^##\s+)", raw, flags=re.MULTILINE)
+        for sec in sections:
+            block = sec.strip()
+            if block and not block.startswith("# "):
+                yield fpath.stem, block

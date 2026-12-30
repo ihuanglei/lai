@@ -83,7 +83,7 @@ def update_secrets(
     return result, target
 
 
-_RESERVED_SECRET_KEYS = frozenset({"models"})
+_RESERVED_SECRET_KEYS = frozenset({"models", "mcp"})
 _DB_SECRET_TYPES = frozenset({"sqlite", "sqlite3", "mysql", "postgres", "postgresql"})
 
 

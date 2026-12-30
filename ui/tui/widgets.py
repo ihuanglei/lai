@@ -19,6 +19,7 @@ from textual.widgets import Button, Markdown, Static, TextArea
 from core.attachments import extract_local_paths_from_paste
 from core.i18n import t
 from core.workspace import copy_to_downloads, get_workspace_dir, open_local_file, reveal_local_file
+from ui.tui.theme import ACCENT, GREEN, RED
 
 _MAX_TOOL_OUTPUT_PREVIEW = 4000
 _STATUS_BADGE_RE = re.compile(r"([●○]) ([^\s]+)")
@@ -32,7 +33,7 @@ def render_panel_body(body: str) -> Text:
         if m.start() > pos:
             out.append(body[pos : m.start()])
         dot = m.group(1)
-        style = "#9ece6a" if dot == "●" else "#f7768e"
+        style = GREEN if dot == "●" else RED
         out.append(m.group(0), style=style)
         pos = m.end()
     if pos < len(body):
@@ -81,12 +82,12 @@ def format_tool_payload(
     """Format a tool invocation and optional output into a styled Rich Text block."""
     args_str = json.dumps(arguments, ensure_ascii=False, indent=2)
     out = Text()
-    out.append(f"{t('tui.tool.name_label')}: ", style="bold #7aa2f7")
+    out.append(f"{t('tui.tool.name_label')}: ", style=f"bold {ACCENT}")
     out.append(f"{name}\n\n")
-    out.append(f"{t('tui.tool.args_label')}:\n", style="bold #7aa2f7")
+    out.append(f"{t('tui.tool.args_label')}:\n", style=f"bold {ACCENT}")
     out.append(args_str)
     if denied:
-        out.append(f"\n\n{t('tool.denied')}", style="bold #f7768e")
+        out.append(f"\n\n{t('tool.denied')}", style=f"bold {RED}")
     elif output is not None:
         pretty_out = output
         try:
@@ -96,7 +97,7 @@ def format_tool_payload(
             pass
         if len(pretty_out) > _MAX_TOOL_OUTPUT_PREVIEW:
             pretty_out = pretty_out[:_MAX_TOOL_OUTPUT_PREVIEW] + "\n…"
-        out.append(f"\n\n{t('tui.tool.output_label')}:\n", style="bold #9ece6a")
+        out.append(f"\n\n{t('tui.tool.output_label')}:\n", style=f"bold {GREEN}")
         out.append(pretty_out)
     return out
 

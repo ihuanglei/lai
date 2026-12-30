@@ -99,6 +99,11 @@ class InferenceBackend(ABC):
         """Optional provider-specific billing/compute usage summary (None when unsupported)."""
         return None
 
+    def format_status_panel(self, backend_output: str, daemon_lines: list[str]) -> str:
+        """Combine backend status output and local daemon service lines into the `/status` body."""
+        parts = [p for p in (backend_output.strip(), "\n".join(daemon_lines).strip()) if p]
+        return "\n\n".join(parts)
+
     @abstractmethod
     def is_alive(self) -> bool:
         """Return True if the backend is ready to serve requests."""
