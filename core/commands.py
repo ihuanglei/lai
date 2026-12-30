@@ -390,31 +390,6 @@ def cmd_profile(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     ui.on_event(PanelEvent(title=t("cmd.profile.panel_title"), body=body, transient=True))
 
 
-@commands.register("/skills", "cmd.desc.skills", allow_while_busy=True)
-def cmd_skills(session: ChatSession, ui: UIAdapter, arg: str) -> None:
-    snapshot = session.registry.snapshot_skills()
-    if not snapshot:
-        ui.on_event(InfoEvent(t("cmd.skills.empty")))
-        return
-    lines: list[str] = []
-    for sk, is_active, sk_tools in snapshot:
-        state = t("cmd.skills.state_active") if is_active else t("cmd.skills.state_lazy")
-        t_list = (
-            ", ".join(tool.name for tool in sk_tools)
-            if is_active
-            else (sk.entry or t("cmd.skills.domain_label"))
-        )
-        heading = f"{sk.display_name} ({sk.name})" if (sk.title and sk.title != sk.name) else sk.name
-        lines.append(f"• {heading} [{sk.kind} · {state}] — {sk.description}  ({t_list})")
-    ui.on_event(
-        PanelEvent(
-            title=t("cmd.skills.panel_title", count=len(snapshot)),
-            body="\n".join(lines),
-            transient=True,
-        )
-    )
-
-
 @commands.register("/status", "cmd.desc.status")
 def cmd_status(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     resolved = resolve_model_target(session.active_model_profile)
@@ -795,12 +770,14 @@ def _register_builtin_command_plugins() -> None:
     from core.mcp_commands import register_mcp_commands
     from core.memory_commands import register_memory_commands
     from core.model_commands import register_model_commands
+    from core.skill_commands import register_skill_commands
 
     register_colab_commands(commands)
     register_daemon_commands(commands)
     register_mcp_commands(commands)
     register_memory_commands(commands)
     register_model_commands(commands)
+    register_skill_commands(commands)
 
 
 _register_builtin_command_plugins()
