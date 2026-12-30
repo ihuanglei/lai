@@ -429,6 +429,7 @@ def _search_with_python(
 def _run_search(
     target: Path,
     root: Path,
+    roots: list[Path],
     query: str,
     regex: bool,
     case_sensitive: bool,
@@ -447,6 +448,13 @@ def _run_search(
 
     if forced in ("auto", "rg"):
         rg_bin = shutil.which("rg")
+        if not rg_bin:
+            rg_name = "rg.exe" if os.name == "nt" else "rg"
+            for r in roots:
+                candidate = r / "bin" / rg_name
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    rg_bin = str(candidate)
+                    break
         if rg_bin:
             try:
                 matches, truncated = _search_with_rg(
@@ -543,7 +551,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         case_sensitive = bool(args.get("case_sensitive", False))
         glob_pattern = str(args.get("glob", "") or "").strip()
         max_results = max(1, min(int(args.get("max_results", 50) or 50), 200))
-        return _run_search(target, root, query, regex, case_sensitive, glob_pattern, max_results)
+        return _run_search(target, root, roots, query, regex, case_sensitive, glob_pattern, max_results)
 
     if action == "read":
         raw_path = str(args.get("path", ""))

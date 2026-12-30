@@ -578,10 +578,26 @@ def cmd_compact(session: ChatSession, ui: UIAdapter, arg: str) -> None:
     )
 
 
+def _resume_completer(completed: list[str], prefix: str) -> list[tuple[str, str]]:
+    if completed:
+        return []
+    saved = list_saved_sessions(limit=10)
+    options: list[tuple[str, str]] = []
+    for idx, it in enumerate(saved, 1):
+        ts = str(it.get("updated_at") or "")[5:16].replace("T", " ")
+        turns = int(it.get("turns") or 0)
+        title = " ".join(str(it.get("title") or "(untitled)").split()) or "(untitled)"
+        if len(title) > 48:
+            title = title[:47] + "…"
+        options.append((str(idx), f"[{ts} · {turns}t] {title}"))
+    return options
+
+
 @commands.register(
     "/resume",
     "cmd.desc.resume",
-    completer=_static_subcommands([("list", "List saved conversations in this directory")]),
+    takes_arg=True,
+    completer=_resume_completer,
     allow_while_busy=_readonly_subcommands("list"),
 )
 def cmd_resume(session: ChatSession, ui: UIAdapter, arg: str) -> None:

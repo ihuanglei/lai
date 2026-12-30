@@ -30,6 +30,7 @@ from core.engine import AgentEngine
 from core.i18n import set_lang, t
 from core.logging import append_daily_log, append_error_log
 from core.session import ChatSession
+from core.tools_bin import ensure_rg_in_background
 from core.updater import check_for_updates
 from ui.tui.adapter import TextualUIAdapter
 from ui.tui.controllers import (
@@ -188,6 +189,7 @@ class LaiTuiApp(App[None]):
             self.append_status_line(t("app.no_model_hint"), "event-info")
         if self._check_updates:
             self._start_update_check()
+        ensure_rg_in_background()
 
     def _start_update_check(self) -> None:
         """Silently check for newer versions in a background daemon thread using `check_for_updates`."""
@@ -417,10 +419,46 @@ class LaiTuiApp(App[None]):
         bar.append(stats)
         self.query_one("#status-bar", Static).update(bar)
 
+    def _is_near_bottom(self) -> bool:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        return scroll.scroll_y >= scroll.max_scroll_y - 4
+
+    def _should_follow_stream(self, handle: dict[str, Any]) -> bool:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        if self._is_near_bottom():
+            handle["auto_follow"] = True
+            return True
+        if handle.get("auto_follow") and scroll.scroll_y < handle.get("last_auto_scroll_y", 0) - 1:
+            handle["auto_follow"] = False
+            return False
+        return bool(handle.get("auto_follow", False))
+
+    def _scroll_to_bottom_after_refresh(self) -> None:
+        if self._unmounted:
+            return
+        try:
+            scroll = self.query_one("#chat-scroll", VerticalScroll)
+            scroll.scroll_end(animate=False)
+        except Exception:
+            pass
+
+    def _scroll_stream_to_bottom(self, handle: dict[str, Any]) -> None:
+        if self._unmounted:
+            return
+        try:
+            if not self._should_follow_stream(handle):
+                return
+            scroll = self.query_one("#chat-scroll", VerticalScroll)
+            scroll.scroll_end(animate=False)
+            handle["last_auto_scroll_y"] = scroll.scroll_y
+        except Exception:
+            pass
+
     def _scroll_if_near_bottom(self, force: bool = False) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         if force or scroll.scroll_y >= scroll.max_scroll_y - 4:
             scroll.scroll_end(animate=False)
+            self.call_after_refresh(self._scroll_to_bottom_after_refresh)
 
     def push_progress(self, label: str, *, track_elapsed: bool = False) -> int:
         return self._spinner.push_progress(label, track_elapsed=track_elapsed)
@@ -636,6 +674,8 @@ class LaiTuiApp(App[None]):
             "thinking_box": None,
             "thinking_body": None,
             "expand_think": expand_think,
+            "auto_follow": True,
+            "last_auto_scroll_y": scroll.scroll_y,
         }
 
     def update_stream_thinking(
@@ -668,13 +708,29 @@ class LaiTuiApp(App[None]):
         self._scroll_if_near_bottom()
 
     def update_stream_answer(self, handle: dict[str, Any], text: str, raw_mode: bool) -> None:
-        handle["answer"].update(text)
-        self._scroll_if_near_bottom()
+        follow = self._should_follow_stream(handle)
+        widget = handle["answer"]
+        awaitable = widget.update(text)
+        if not follow:
+            return
+        if isinstance(widget, Markdown) and awaitable is not None:
+            async def _follow_markdown() -> None:
+                try:
+                    await awaitable
+                except Exception:
+                    return
+                self.call_after_refresh(self._scroll_stream_to_bottom, handle)
+
+            self.call_later(_follow_markdown)
+        else:
+            self._scroll_stream_to_bottom(handle)
+            self.call_after_refresh(self._scroll_stream_to_bottom, handle)
 
     def finish_assistant_stream(self, handle: dict[str, Any], elapsed: float) -> None:
         handle["container"].mount(Static(f"{elapsed:.1f}s", classes="turn-elapsed"))
         self.refresh_status_bar()
-        self._scroll_if_near_bottom()
+        if self._should_follow_stream(handle):
+            self._scroll_if_near_bottom(force=True)
 
     def action_toggle_latest_thinking(self) -> None:
         if self._has_modal:

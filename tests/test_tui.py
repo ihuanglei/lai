@@ -31,9 +31,11 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._old_root = os.environ.get("LAI_FILES_ROOT")
         self._old_secrets = os.environ.get("LAI_SECRETS_FILE")
+        self._old_auto_rg = os.environ.get("LAI_AUTO_DOWNLOAD_RG")
         os.environ["LAI_FILES_ROOT"] = self._tmp.name
         self.tmp_path = Path(self._tmp.name)
         os.environ["LAI_SECRETS_FILE"] = str(self.tmp_path / ".secrets.json")
+        os.environ["LAI_AUTO_DOWNLOAD_RG"] = "0"
 
     def tearDown(self) -> None:
         if self._old_root is None:
@@ -44,6 +46,10 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             os.environ.pop("LAI_SECRETS_FILE", None)
         else:
             os.environ["LAI_SECRETS_FILE"] = self._old_secrets
+        if self._old_auto_rg is None:
+            os.environ.pop("LAI_AUTO_DOWNLOAD_RG", None)
+        else:
+            os.environ["LAI_AUTO_DOWNLOAD_RG"] = self._old_auto_rg
         self._tmp.cleanup()
 
     def _make_zero_skill_app(self, auto_connect: bool = False) -> LaiTuiApp:
@@ -338,6 +344,31 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("…", rendered)
             for snippet in ("封死蜂巢", "全部员", "开始向爱丽丝", "给她开绿灯", "权限冲突转而合作"):
                 self.assertIn(snippet, rendered)
+
+    async def test_streaming_markdown_auto_scrolls_to_bottom(self) -> None:
+        from textual.containers import VerticalScroll
+
+        app = self._make_zero_skill_app()
+        async with app.run_test(size=(80, 14)) as pilot:
+            await pilot.pause(0.05)
+            handle = await app.begin_assistant_stream(expand_think=False, raw_mode=False, assistant_name="LAI")
+            acc = ""
+            for i in range(8):
+                acc += f"\n\n### Section {i}\n- line a\n- line b\n- line c\n- line d\n- line e"
+                app.update_stream_answer(handle, acc, raw_mode=False)
+                await pilot.pause(0.05)
+            await pilot.pause(0.1)
+            scroll = app.query_one("#chat-scroll", VerticalScroll)
+            self.assertGreater(scroll.max_scroll_y, 20)
+            self.assertGreaterEqual(scroll.scroll_y, scroll.max_scroll_y - 1)
+
+            # Scrolling up manually pauses auto-follow so new chunks do not yank the viewport
+            scroll.scroll_to(y=0, animate=False)
+            await pilot.pause(0.05)
+            acc += "\n\n### Section Extra\n- line 1\n- line 2\n- line 3\n- line 4"
+            app.update_stream_answer(handle, acc, raw_mode=False)
+            await pilot.pause(0.1)
+            self.assertLess(scroll.scroll_y, 5)
 
 
 if __name__ == "__main__":

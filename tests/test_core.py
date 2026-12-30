@@ -571,6 +571,11 @@ class CoreTest(unittest.TestCase):
         self.assertNotEqual(s2.session_id, old_id)
         self.assertEqual(len(list_saved_sessions()), 1)
 
+        # /resume completion dynamically lists saved conversations for arrow-key selection
+        resume_opts = commands.complete("/resume ", s2.registry)
+        self.assertGreaterEqual(len(resume_opts), 1)
+        self.assertEqual(resume_opts[0][0], "/resume 1")
+
         # /resume command restores the saved session and emits SessionResumedEvent
         ui = HeadlessUIAdapter()
         handled, _ = commands.dispatch(s2, ui, "/resume")
@@ -1476,6 +1481,75 @@ class CoreTest(unittest.TestCase):
         eng._prepare_user_turn("q2")
         self.assertEqual(sess.messages[-2]["role"], "assistant")
         self.assertEqual(sess.messages[-1]["role"], "user")
+
+    def test_rg_binary_target_resolution_and_local_archive_install(self) -> None:
+        import io
+        import tarfile
+
+        from core.tools_bin import (
+            RG_VERSION,
+            build_rg_download_url,
+            download_rg_binary,
+            get_bin_dir,
+        )
+
+        self.assertEqual(RG_VERSION, "16.0.0")
+        mac_url = build_rg_download_url(system="Darwin", machine="arm64")
+        self.assertEqual(
+            mac_url,
+            "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-aarch64-apple-darwin.tar.gz",
+        )
+        win_url = build_rg_download_url(system="Windows", machine="AMD64")
+        self.assertTrue(win_url is not None and win_url.endswith("x86_64-pc-windows-msvc.zip"))
+
+        # Build a tiny fake ripgrep tar.gz and install via file:// URL into `.lai/bin/`
+        archive = self.tmp_path / "ripgrep-16.0.0-test.tar.gz"
+        with tarfile.open(archive, "w:gz") as tf:
+            payload = b"#!/bin/sh\necho ripgrep 16.0.0\n"
+            info = tarfile.TarInfo("ripgrep-16.0.0/rg")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+
+        installed = download_rg_binary(version="16.0.0", url=archive.as_uri())
+        self.assertTrue(installed.is_file())
+        self.assertEqual(installed.parent, get_bin_dir())
+        self.assertEqual((get_bin_dir() / "rg.version").read_text(encoding="utf-8").strip(), "16.0.0")
+        self.assertTrue(os.access(installed, os.X_OK))
+
+        # Verify worker.py discovers `.lai/bin/rg` when system PATH has no `rg`
+        import importlib.util
+
+        worker_path = Path(__file__).resolve().parents[1] / "skills" / "files" / "scripts" / "worker.py"
+        spec = importlib.util.spec_from_file_location("test_files_worker_rg", worker_path)
+        assert spec is not None and spec.loader is not None
+        worker_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker_mod)
+
+        ws = get_bin_dir().parent.resolve()
+        note = ws / "note.txt"
+        note.write_text("alpha needle beta\n", encoding="utf-8")
+        # Fake rg that outputs ripgrep --json match payload for `note.txt`
+        fake_match = json.dumps(
+            {
+                "type": "match",
+                "data": {
+                    "path": {"text": str(note)},
+                    "lines": {"text": "alpha needle beta\n"},
+                    "line_number": 1,
+                },
+            }
+        )
+        installed.write_text(f"#!/bin/sh\ncat <<'EOF'\n{fake_match}\nEOF\n", encoding="utf-8")
+        installed.chmod(0o755)
+        from unittest.mock import patch
+
+        with patch.object(worker_mod.shutil, "which", return_value=None):
+            res = worker_mod.handle_request(
+                {"action": "search", "roots": [str(ws)], "args": {"query": "needle", "path": "."}}
+            )
+        self.assertEqual(res["engine"], "rg")
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["matches"][0]["path"], "note.txt")
 
 
 if __name__ == "__main__":
