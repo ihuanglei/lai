@@ -1,4 +1,4 @@
-"""Thin native multimodal attachment layer (images + plain UTF-8 text, macOS clipboard & drag-and-drop)."""
+"""Thin lazy attachment layer (images, UTF-8 text, and path-only media/binary files)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from core.workspace import get_workspace_dir
@@ -29,6 +29,26 @@ IMAGE_EXTENSIONS = {
     ".tiff",
     ".heic",
 }
+VIDEO_EXTENSIONS = {
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".avi",
+    ".webm",
+    ".m4v",
+    ".flv",
+    ".wmv",
+    ".ts",
+}
+AUDIO_EXTENSIONS = {
+    ".mp3",
+    ".wav",
+    ".m4a",
+    ".flac",
+    ".aac",
+    ".ogg",
+    ".opus",
+}
 MAX_IMAGE_EDGE = int(os.getenv("LAI_MAX_IMAGE_EDGE", "1024"))
 MAX_RAW_IMAGE_BYTES = 600_000
 MAX_TEXT_ATTACHMENT_CHARS = 30_000
@@ -36,9 +56,9 @@ MAX_TEXT_ATTACHMENT_CHARS = 30_000
 
 @dataclass
 class Attachment:
-    """A pending native image or plain-text attachment queued for the next user turn."""
+    """A pending attachment queued by path and materialized lazily at send time."""
 
-    kind: str  # "image" | "file"
+    kind: str  # "image" | "file" | "path"
     name: str
     path: Path
     size_bytes: int
@@ -48,7 +68,16 @@ class Attachment:
 
     @property
     def icon(self) -> str:
-        return "🖼" if self.kind == "image" else "📄"
+        if self.kind == "image":
+            return "🖼"
+        ext = self.path.suffix.lower()
+        if ext in VIDEO_EXTENSIONS:
+            return "🎬"
+        if ext in AUDIO_EXTENSIONS:
+            return "🎵"
+        if self.kind == "path":
+            return "📎"
+        return "📄"
 
     @property
     def size_label(self) -> str:
@@ -150,31 +179,74 @@ def _prepare_image_bytes(path: Path) -> tuple[bytes, str]:
 
 
 def load_attachment(path: Path) -> Attachment:
-    """Load a native image or plain UTF-8 text file; complex document parsing belongs in Skills."""
+    """Queue a local file by path and metadata only; heavy conversion happens lazily on send."""
     target = path.expanduser().resolve()
     if not target.exists() or not target.is_file():
         raise FileNotFoundError(str(path))
 
     ext = target.suffix.lower()
+    file_size = target.stat().st_size
     if ext in IMAGE_EXTENSIONS:
-        img_bytes, mime = _prepare_image_bytes(target)
+        mime = mimetypes.guess_type(target.name)[0] or "image/png"
         return Attachment(
             kind="image",
             name=target.name,
             path=target,
+            size_bytes=file_size,
+            mime=mime,
+        )
+
+    if ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS:
+        default_mime = "video/mp4" if ext in VIDEO_EXTENSIONS else "audio/mpeg"
+        mime = mimetypes.guess_type(target.name)[0] or default_mime
+        return Attachment(
+            kind="path",
+            name=target.name,
+            path=target,
+            size_bytes=file_size,
+            mime=mime,
+        )
+
+    mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    return Attachment(
+        kind="file",
+        name=target.name,
+        path=target,
+        size_bytes=file_size,
+        mime=mime,
+    )
+
+
+def materialize_attachment(att: Attachment) -> Attachment:
+    """Materialize a queued attachment at send time (resize image, read text, or keep path-only)."""
+    target = att.path
+    if not target.exists() or not target.is_file():
+        raise FileNotFoundError(str(target))
+
+    if att.kind == "path":
+        return att
+
+    if att.kind == "image":
+        if att.image_b64:
+            return att
+        img_bytes, mime = _prepare_image_bytes(target)
+        return replace(
+            att,
             size_bytes=len(img_bytes),
             mime=mime,
             image_b64=base64.b64encode(img_bytes).decode("ascii"),
         )
+
+    if att.text_content:
+        return att
 
     file_size = target.stat().st_size
     max_read_bytes = MAX_TEXT_ATTACHMENT_CHARS * 4 + 4096
     with open(target, "rb") as fh:
         head = fh.read(8192)
         if b"\x00" in head:
-            raise ValueError(
-                f"Unsupported binary format for native attachment: {target.name} (only images and plain text are handled natively; use a Skill for complex documents)."
-            )
+            mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            return replace(att, kind="path", size_bytes=file_size, mime=mime, text_content="")
         rest = fh.read(max(0, max_read_bytes - len(head)))
         truncated_bytes = bool(fh.read(1))
     raw_bytes = head + rest
@@ -184,14 +256,7 @@ def load_attachment(path: Path) -> Attachment:
         total_desc = f"{file_size:,} bytes" if truncated_bytes else f"{len(text):,} chars"
         text = text[:MAX_TEXT_ATTACHMENT_CHARS] + f"\n\n... [truncated, total {total_desc}]"
     mime = mimetypes.guess_type(target.name)[0] or "text/plain"
-    return Attachment(
-        kind="file",
-        name=target.name,
-        path=target,
-        size_bytes=file_size,
-        mime=mime,
-        text_content=text,
-    )
+    return replace(att, kind="file", size_bytes=file_size, mime=mime, text_content=text)
 
 
 def extract_local_paths_from_paste(raw_text: str) -> list[Path]:

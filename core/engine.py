@@ -9,6 +9,7 @@ import threading
 import traceback
 from typing import Any
 
+from core.attachments import materialize_attachment
 from core.events import (
     AttachmentsChangedEvent,
     ErrorEvent,
@@ -239,12 +240,21 @@ class AgentEngine:
 
         return last_resp
 
-    def _prepare_user_turn(self, user_input: str) -> TurnContext:
+    def _prepare_user_turn(self, user_input: str) -> TurnContext | None:
         """Prepare attachments, append the user message, and build TurnContext."""
         self.session.ensure_current_date()
-        attachments = self.session.pop_pending_attachments()
-        if attachments:
+        raw_attachments = self.session.pop_pending_attachments()
+        if raw_attachments:
             self.ui.on_event(AttachmentsChangedEvent(count=0))
+
+        try:
+            attachments = [materialize_attachment(a) for a in raw_attachments]
+        except Exception as exc:
+            if raw_attachments:
+                self.session.pending_attachments[:0] = raw_attachments
+                self.ui.on_event(AttachmentsChangedEvent(count=len(self.session.pending_attachments)))
+            self.ui.on_event(ErrorEvent(str(exc)))
+            return None
 
         # Prune raw base64 images and previous-turn reasoning from older turns
         for prev in self.session.messages:
@@ -255,6 +265,7 @@ class AgentEngine:
 
         image_atts = [a for a in attachments if a.kind == "image"]
         file_atts = [a for a in attachments if a.kind == "file"]
+        path_atts = [a for a in attachments if a.kind == "path"]
 
         content_parts: list[str] = []
         for fa in file_atts:
@@ -262,10 +273,20 @@ class AgentEngine:
                 prompt("engine.attachment_header", name=fa.name)
                 + f"```\n{fa.text_content}\n```"
             )
+        for pa in path_atts:
+            content_parts.append(
+                prompt(
+                    "engine.attachment_path_header",
+                    name=pa.name,
+                    path=str(pa.path),
+                    mime=pa.mime,
+                    size=pa.size_label,
+                )
+            )
         prompt_text = user_input.strip()
         if not prompt_text and image_atts:
             prompt_text = t("attach.default_image_prompt")
-        elif not prompt_text and file_atts:
+        elif not prompt_text and (file_atts or path_atts):
             prompt_text = t("attach.default_file_prompt")
         if prompt_text:
             content_parts.append(prompt_text)
@@ -292,12 +313,14 @@ class AgentEngine:
             user_input=user_input,
             log_user_text=log_user_text,
             user_msg=user_msg,
-            attachments=attachments,
+            attachments=raw_attachments,
         )
 
     def run_turn(self, user_input: str) -> str:
         """Run a full user turn across one or more model + tool execution steps."""
         ctx = self._prepare_user_turn(user_input)
+        if ctx is None:
+            return ""
         with self._cancel_lock:
             self._active_cancel = ctx.cancel_event
         try:

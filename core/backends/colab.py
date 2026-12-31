@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 import collections
+import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,9 +23,10 @@ from core.backends.base import (
     ModelSpec,
     passthrough_progress,
 )
+from core.fs import atomic_write_json, file_lock
 from core.i18n import t
 from core.pipe import PersistentColabPipe
-from core.workspace import PROJECT_ROOT
+from core.workspace import PROJECT_ROOT, get_workspace_dir
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
 _OLLAMA_PROGRESS_RE = re.compile(r"^pulling\s+(?:manifest|[0-9a-f]+:\s*\d+%)\b", re.IGNORECASE)
@@ -66,11 +70,253 @@ def _translate_init_event(line: str) -> str | None:
         return m.group(3) or line
 
 
-def resolve_colab_preset(gpu: str) -> tuple[str, str, str]:
-    """Resolve `(gpu_upper, model, ctx_size)` from GPU name and env overrides."""
+@dataclass(frozen=True)
+class ColabModelPreset:
+    """Declarative Colab Ollama model preset selectable via `/colab start|sync <gpu> <alias>`."""
+
+    alias: str
+    model: str
+    label: str
+    default_ctx: str
+    gpus: tuple[str, ...] = ("L4", "T4", "A100")
+
+
+COLAB_MODEL_PRESETS: tuple[ColabModelPreset, ...] = (
+    ColabModelPreset(
+        alias="qwen3.5-35b",
+        model="hf.co/unsloth/Qwen3.5-35B-A3B-GGUF:UD-IQ4_XS",
+        label="Qwen3.5-35B-A3B (UD-IQ4_XS, L4 default)",
+        default_ctx="16384",
+        gpus=("L4", "A100"),
+    ),
+    ColabModelPreset(
+        alias="qwen4-35b",
+        model="hf.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-Q2_K_XL",
+        label="Qwen4-35B-A3B-abliterated (UD-Q2_K_XL)",
+        default_ctx="16384",
+        gpus=("L4", "T4", "A100"),
+    ),
+    ColabModelPreset(
+        alias="qwen3-8b",
+        model="qwen3:8b",
+        label="Qwen3-8B (T4 default)",
+        default_ctx="8192",
+        gpus=("L4", "T4", "A100"),
+    ),
+)
+
+_HF_URL_RE = re.compile(
+    r"^https?://(?:www\.)?huggingface\.co/([^/\s]+/[^/\s]+?)(?:/(?:tree|blob)/[^/\s]+/([^/\s?#]+)(?:/[^?#]*)?)?/?(?:[?#].*)?$"
+)
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+
+
+def get_colab_models_file() -> Path:
+    """Return `.lai/colab_models.json` storing user-defined Colab model presets."""
+    return get_workspace_dir() / "colab_models.json"
+
+
+def normalize_hf_or_ollama_model(raw_model: str) -> str:
+    """Normalize a HuggingFace tree/blob URL into `hf.co/<repo>:<quant>`, or return the trimmed tag."""
+    clean = (raw_model or "").strip()
+    if not clean:
+        return ""
+    m = _HF_URL_RE.match(clean)
+    if m:
+        repo, quant = m.group(1), m.group(2)
+        if quant and not quant.lower().endswith(".gguf"):
+            return f"hf.co/{repo}:{quant}"
+        return f"hf.co/{repo}"
+    return clean
+
+
+def _parse_gpus(raw_gpus: Any) -> tuple[str, ...]:
+    if isinstance(raw_gpus, str):
+        items = [g.strip().upper() for g in re.split(r"[,\s/]+", raw_gpus) if g.strip()]
+    elif isinstance(raw_gpus, (list, tuple)):
+        items = [str(g).strip().upper() for g in raw_gpus if str(g).strip()]
+    else:
+        items = []
+    valid = tuple(dict.fromkeys(g for g in items if re.fullmatch(r"[A-Z0-9_-]{1,16}", g)))
+    return valid or ("L4", "T4", "A100")
+
+
+def _parse_custom_models_payload(data: Any) -> list[ColabModelPreset]:
+    if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+        raise ValueError("Invalid colab_models.json format: expected {'models': [...]}.")
+    out: list[ColabModelPreset] = []
+    seen: set[str] = set()
+    for item in data["models"]:
+        if not isinstance(item, dict):
+            continue
+        alias = str(item.get("alias") or "").strip()
+        model = normalize_hf_or_ollama_model(str(item.get("model") or ""))
+        if not alias or not model or not _ALIAS_RE.fullmatch(alias):
+            continue
+        low = alias.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        label = str(item.get("label") or "").strip() or model
+        ctx = str(item.get("default_ctx") or item.get("ctx") or "16384").strip()
+        if not ctx.isdigit():
+            ctx = "16384"
+        gpus = _parse_gpus(item.get("gpus"))
+        out.append(
+            ColabModelPreset(
+                alias=alias,
+                model=model,
+                label=label,
+                default_ctx=ctx,
+                gpus=gpus,
+            )
+        )
+    return out
+
+
+def _read_custom_colab_models_strict(path: Path) -> list[ColabModelPreset]:
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Refusing to overwrite corrupt {path.name}: {exc}") from exc
+    return _parse_custom_models_payload(data)
+
+
+def _write_custom_colab_models(path: Path, items: list[ColabModelPreset]) -> None:
+    payload = {
+        "models": [
+            {
+                "alias": p.alias,
+                "model": p.model,
+                "label": p.label,
+                "default_ctx": p.default_ctx,
+                "gpus": list(p.gpus),
+            }
+            for p in items
+        ]
+    }
+    atomic_write_json(path, payload)
+
+
+def load_custom_colab_models() -> list[ColabModelPreset]:
+    """Load user-configured Colab model presets from `.lai/colab_models.json`."""
+    try:
+        return _read_custom_colab_models_strict(get_colab_models_file())
+    except Exception:
+        return []
+
+
+def save_custom_colab_model(
+    alias: str,
+    model: str,
+    *,
+    gpus: str | tuple[str, ...] | list[str] = ("L4", "T4"),
+    default_ctx: str = "16384",
+    label: str = "",
+) -> ColabModelPreset:
+    """Validate and persist a custom Colab model preset into `.lai/colab_models.json`."""
+    clean_alias = (alias or "").strip()
+    if not _ALIAS_RE.fullmatch(clean_alias):
+        raise ValueError(f"Invalid model alias: {clean_alias!r} (use letters, digits, ., _, -).")
+    clean_model = normalize_hf_or_ollama_model(model)
+    if not clean_model or any(ch in clean_model for ch in ("\n", "\r", " ")):
+        raise ValueError("Model tag or HuggingFace URL is required and must not contain spaces.")
+    if clean_model.startswith(("http://", "https://")):
+        raise ValueError("Unsupported URL; provide a HuggingFace model URL or Ollama tag (e.g. hf.co/<repo>:<quant>).")
+    clean_ctx = (default_ctx or "16384").strip()
+    if not clean_ctx.isdigit() or int(clean_ctx) < 512:
+        raise ValueError(f"Invalid context length: {clean_ctx!r}")
+    parsed_gpus = _parse_gpus(gpus)
+    clean_label = (label or "").strip() or f"{clean_model} (custom)"
+
+    preset = ColabModelPreset(
+        alias=clean_alias,
+        model=clean_model,
+        label=clean_label,
+        default_ctx=clean_ctx,
+        gpus=parsed_gpus,
+    )
+    path = get_colab_models_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(path.with_suffix(".lock")):
+        existing = [
+            p for p in _read_custom_colab_models_strict(path) if p.alias.lower() != clean_alias.lower()
+        ]
+        existing.append(preset)
+        _write_custom_colab_models(path, existing)
+    return preset
+
+
+def remove_custom_colab_model(alias: str) -> bool:
+    """Remove a custom Colab model preset by alias from `.lai/colab_models.json`."""
+    clean_alias = (alias or "").strip().lower()
+    if not clean_alias:
+        return False
+    path = get_colab_models_file()
+    if not path.is_file():
+        return False
+    with file_lock(path.with_suffix(".lock")):
+        existing = _read_custom_colab_models_strict(path)
+        kept = [p for p in existing if p.alias.lower() != clean_alias]
+        if len(kept) == len(existing):
+            return False
+        _write_custom_colab_models(path, kept)
+    return True
+
+
+def list_colab_model_presets(gpu: str = "") -> list[ColabModelPreset]:
+    """Return merged built-in and custom Colab model presets filtered by GPU."""
+    custom = load_custom_colab_models()
+    custom_by_key = {p.alias.lower(): p for p in custom}
+    merged: list[ColabModelPreset] = []
+    seen: set[str] = set()
+    for p in COLAB_MODEL_PRESETS:
+        key = p.alias.lower()
+        merged.append(custom_by_key.get(key, p))
+        seen.add(key)
+    for p in custom:
+        if p.alias.lower() not in seen:
+            merged.append(p)
+
+    gpu_upper = gpu.strip().upper()
+    if not gpu_upper:
+        return merged
+    matched = [p for p in merged if gpu_upper in p.gpus]
+    if gpu_upper == "T4":
+        matched.sort(key=lambda p: 0 if p.alias == "qwen3-8b" else 1)
+    return matched
+
+
+def _colab_preset_lookup() -> dict[str, ColabModelPreset]:
+    return {p.alias.lower(): p for p in list_colab_model_presets()}
+
+
+def _normalize_colab_model_arg(raw_model: str) -> tuple[str, str]:
+    """Resolve an alias, HuggingFace URL, or raw Ollama tag into `(model_tag, default_ctx)`."""
+    clean = (raw_model or "").strip()
+    if not clean:
+        return "", ""
+    preset = _colab_preset_lookup().get(clean.lower())
+    if preset is not None:
+        return preset.model, preset.default_ctx
+    normalized = normalize_hf_or_ollama_model(clean)
+    if normalized != clean:
+        return normalized, "16384"
+    return clean, ""
+
+
+def resolve_colab_preset(gpu: str, model_arg: str = "") -> tuple[str, str, str]:
+    """Resolve `(gpu_upper, model, ctx_size)` from GPU name, explicit model arg, and env overrides."""
     gpu_upper = (gpu or "L4").strip().upper() or "L4"
-    model = os.getenv("OLLAMA_MODEL", "").strip()
     ctx = os.getenv("LAI_CTX_SIZE", "").strip()
+
+    explicit_model, preset_ctx = _normalize_colab_model_arg(model_arg)
+    if explicit_model:
+        return gpu_upper, explicit_model, ctx or preset_ctx or "16384"
+
+    model = os.getenv("OLLAMA_MODEL", "").strip()
     if not model:
         if gpu_upper == "L4":
             model = "hf.co/unsloth/Qwen3.5-35B-A3B-GGUF:UD-IQ4_XS"
@@ -214,6 +460,7 @@ def run_colab_launcher(
     action: str,
     gpu_arg: str = "",
     *,
+    model_arg: str = "",
     on_info: Callable[[str], None] | None = None,
     progress_runner: Callable[[str, Callable[[], Any]], Any] = passthrough_progress,
     start_daemon: bool = False,
@@ -226,7 +473,20 @@ def run_colab_launcher(
         return False, (gpu_arg.strip().upper() or "L4"), t("colab.cli.missing_colab")
 
     is_sync = action == "sync"
-    raw_gpu = gpu_arg.strip().upper()
+    tokens = gpu_arg.strip().split(None, 1)
+    first_tok = tokens[0] if tokens else ""
+    extra_model = model_arg.strip() or (tokens[1].strip() if len(tokens) > 1 else "")
+
+    # Allow `/colab sync <model_alias>` without specifying GPU
+    if is_sync and first_tok and not extra_model and (
+        first_tok.lower() in _colab_preset_lookup()
+        or first_tok.startswith(("hf.co/", "http://", "https://"))
+        or ":" in first_tok
+    ):
+        extra_model = first_tok
+        first_tok = ""
+
+    raw_gpu = first_tok.upper()
     if is_sync and not raw_gpu:
         gpu = ""
         gpu_label = "auto"
@@ -234,7 +494,7 @@ def run_colab_launcher(
         gpu = raw_gpu or "L4"
         gpu_label = gpu
     if gpu and not re.fullmatch(r"[A-Z0-9_-]{1,16}", gpu):
-        return False, gpu_label, t("cmd.start.invalid_gpu", gpu=gpu_arg.strip())
+        return False, gpu_label, t("cmd.start.invalid_gpu", gpu=first_tok)
 
     tail: collections.deque[str] = collections.deque(maxlen=25)
     last_progress = ""
@@ -273,7 +533,11 @@ def run_colab_launcher(
 
     def _run_remote_init(model: str, ctx_size: str) -> int:
         nonlocal last_progress
-        remote_cmd = f"OLLAMA_MODEL='{model}' LAI_CTX_SIZE='{ctx_size}' python3 {remote_dir}/init_model.py"
+        remote_cmd = (
+            f"OLLAMA_MODEL={shlex.quote(model)} "
+            f"LAI_CTX_SIZE={shlex.quote(ctx_size)} "
+            f"python3 {shlex.quote(remote_dir)}/init_model.py"
+        )
         rc, lp = _run_streamed_cmd(
             ["colab", "ssh", "-s", session_name, "--", remote_cmd],
             emit=emit,
@@ -296,7 +560,7 @@ def run_colab_launcher(
                 else:
                     eff_gpu = "L4"
                     emit(t("colab.cli.default_gpu", gpu=eff_gpu))
-            eff_gpu, model, ctx_size = resolve_colab_preset(eff_gpu)
+            eff_gpu, model, ctx_size = resolve_colab_preset(eff_gpu, model_arg=extra_model)
             resolved_gpu_box[0] = eff_gpu
             emit(t("cmd.start.step2", remote_dir=remote_dir))
             rc = _upload_scripts()
@@ -307,7 +571,7 @@ def run_colab_launcher(
             if rc != 0:
                 return rc
         else:
-            eff_gpu, model, ctx_size = resolve_colab_preset(gpu)
+            eff_gpu, model, ctx_size = resolve_colab_preset(gpu, model_arg=extra_model)
             resolved_gpu_box[0] = eff_gpu
             emit(t("cmd.start.step1", session=session_name, gpu=eff_gpu))
             rc, lp = _run_streamed_cmd(

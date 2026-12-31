@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import shlex
+from typing import TYPE_CHECKING, Any
 
 from core.backends import resolve_model_target
-from core.backends.colab import probe_colab_session, run_colab_launcher, stop_colab_session
-from core.events import ErrorEvent, InfoEvent, ModelChangedEvent, WarningEvent
+from core.backends.colab import (
+    get_colab_models_file,
+    list_colab_model_presets,
+    load_custom_colab_models,
+    probe_colab_session,
+    remove_custom_colab_model,
+    run_colab_launcher,
+    save_custom_colab_model,
+    stop_colab_session,
+)
+from core.events import ErrorEvent, InfoEvent, ModelChangedEvent, PanelEvent, WarningEvent
 from core.i18n import t
 from core.pipe_daemon import stop_pipe_daemon
 from core.protocols import UIAdapter
@@ -55,16 +65,131 @@ def _run_colab_action(session: ChatSession, ui: UIAdapter, action: str, arg: str
 def _colab_completer(completed: list[str], prefix: str) -> list[tuple[str, str]]:
     if not completed:
         return [
-            ("start", "Start Colab GPU runtime and connect"),
-            ("sync", "Sync scripts and resume Ollama model init"),
+            ("start ", "Start Colab GPU runtime and connect"),
+            ("sync ", "Sync scripts and pull/switch Ollama model"),
             ("stop", "Release Colab runtime and stop billing"),
+            ("models", "List built-in and custom Colab models"),
+            ("add", "Add a custom Colab model preset"),
+            ("rm ", "Remove a custom Colab model preset"),
         ]
-    if len(completed) == 1 and completed[0].lower() in ("start", "sync"):
-        return [
-            ("L4", "L4 24GB (Qwen3.5-35B)"),
-            ("T4", "T4 16GB (Qwen3-8B)"),
-        ]
+    action = completed[0].lower()
+    if len(completed) == 1:
+        if action in ("start", "sync"):
+            return [
+                ("L4 ", "L4 24GB (large & small weights)"),
+                ("T4 ", "T4 16GB (small weights)"),
+            ]
+        if action == "rm":
+            return [(p.alias, p.label) for p in load_custom_colab_models()]
+    if len(completed) == 2 and action in ("start", "sync"):
+        return [(p.alias, p.label) for p in list_colab_model_presets(completed[1])]
     return []
+
+
+def _colab_models(ui: UIAdapter) -> None:
+    custom_keys = {p.alias.lower() for p in load_custom_colab_models()}
+    presets = list_colab_model_presets()
+    lines: list[str] = []
+    for p in presets:
+        tag = t("cmd.colab.models.tag_custom") if p.alias.lower() in custom_keys else t("cmd.colab.models.tag_builtin")
+        gpus_str = "/".join(p.gpus)
+        lines.append(f"• {p.alias}  [{gpus_str} · ctx {p.default_ctx}]  {tag}")
+        lines.append(f"  {p.model}")
+    lines.append("")
+    lines.append(t("cmd.colab.models.footer", path=get_colab_models_file()))
+    ui.on_event(
+        PanelEvent(
+            title=t("cmd.colab.models.title", count=len(presets)),
+            body="\n".join(lines),
+            transient=True,
+        )
+    )
+
+
+def _colab_add(ui: UIAdapter, rest: str) -> None:
+    raw = rest.strip()
+    if raw:
+        try:
+            parts = shlex.split(raw)
+        except ValueError as exc:
+            ui.on_event(WarningEvent(str(exc)))
+            return
+        if len(parts) < 2:
+            ui.on_event(WarningEvent(t("cmd.colab.add.usage")))
+            return
+        alias = parts[0]
+        model = parts[1]
+        gpus = parts[2] if len(parts) >= 3 else "L4,T4"
+        ctx = parts[3] if len(parts) >= 4 else "16384"
+        label = " ".join(parts[4:]) if len(parts) >= 5 else ""
+        try:
+            saved = save_custom_colab_model(alias, model, gpus=gpus, default_ctx=ctx, label=label)
+        except ValueError as exc:
+            ui.on_event(WarningEvent(str(exc)))
+            return
+        ui.on_event(
+            InfoEvent(
+                t(
+                    "cmd.colab.add.saved",
+                    alias=saved.alias,
+                    model=saved.model,
+                    gpus="/".join(saved.gpus),
+                )
+            )
+        )
+        return
+
+    fields: list[dict[str, Any]] = [
+        {"key": "alias", "label": t("cmd.colab.add.field_alias"), "placeholder": "qwen4-35b-q4", "required": True, "focus": True},
+        {"key": "model", "label": t("cmd.colab.add.field_model"), "placeholder": "https://huggingface.co/... or hf.co/...", "required": True},
+        {"key": "gpus", "label": t("cmd.colab.add.field_gpus"), "default": "L4,T4", "placeholder": "L4,T4", "required": True},
+        {"key": "ctx", "label": t("cmd.colab.add.field_ctx"), "default": "16384", "placeholder": "16384"},
+        {"key": "label", "label": t("cmd.colab.add.field_label"), "placeholder": t("cmd.colab.add.field_label_ph")},
+    ]
+    form = ui.prompt_form(
+        title=t("cmd.colab.add.form_title"),
+        fields=fields,
+        submit_label=t("cmd.colab.add.form_submit"),
+    )
+    if form is None:
+        return
+    try:
+        saved = save_custom_colab_model(
+            form.get("alias", ""),
+            form.get("model", ""),
+            gpus=form.get("gpus", "L4,T4"),
+            default_ctx=form.get("ctx", "16384"),
+            label=form.get("label", ""),
+        )
+    except ValueError as exc:
+        ui.on_event(WarningEvent(str(exc)))
+        return
+    ui.on_event(
+        InfoEvent(
+            t(
+                "cmd.colab.add.saved",
+                alias=saved.alias,
+                model=saved.model,
+                gpus="/".join(saved.gpus),
+            )
+        )
+    )
+
+
+def _colab_rm(ui: UIAdapter, rest: str) -> None:
+    alias = rest.strip()
+    if not alias:
+        ui.on_event(WarningEvent(t("cmd.colab.rm.usage")))
+        return
+    try:
+        removed = remove_custom_colab_model(alias)
+    except ValueError as exc:
+        ui.on_event(WarningEvent(str(exc)))
+        return
+    if not removed:
+        ui.on_event(WarningEvent(t("cmd.colab.rm.not_found", alias=alias)))
+        return
+    ui.on_event(InfoEvent(t("cmd.colab.rm.removed", alias=alias)))
 
 
 def _colab_start(registry: CommandRegistry, session: ChatSession, ui: UIAdapter, gpu_arg: str) -> None:
@@ -73,6 +198,9 @@ def _colab_start(registry: CommandRegistry, session: ChatSession, ui: UIAdapter,
         lambda: probe_colab_session(session.session, session.remote_dir),
     )
     if state == "ready":
+        if len(gpu_arg.strip().split()) >= 2:
+            _run_colab_action(session, ui, "sync", gpu_arg)
+            return
         ui.on_event(InfoEvent(t("cmd.start.already_running", session=session.session)))
         try:
             session.switch_model(
@@ -122,7 +250,13 @@ def _colab_stop(session: ChatSession, ui: UIAdapter) -> None:
 def register_colab_commands(registry: CommandRegistry) -> None:
     """Explicitly register `/colab` onto `registry`."""
 
-    @registry.register("/colab", "cmd.desc.colab", takes_arg=True, completer=_colab_completer)
+    @registry.register(
+        "/colab",
+        "cmd.desc.colab",
+        takes_arg=True,
+        completer=_colab_completer,
+        allow_while_busy=lambda arg: arg.strip().lower() == "models",
+    )
     def cmd_colab(session: ChatSession, ui: UIAdapter, arg: str) -> None:
         parts = arg.strip().split(None, 1)
         action = parts[0].lower() if parts else ""
@@ -136,5 +270,14 @@ def register_colab_commands(registry: CommandRegistry) -> None:
             return
         if action == "stop":
             _colab_stop(session, ui)
+            return
+        if action == "models":
+            _colab_models(ui)
+            return
+        if action == "add":
+            _colab_add(ui, rest)
+            return
+        if action == "rm":
+            _colab_rm(ui, rest)
             return
         ui.on_event(WarningEvent(t("cmd.colab.usage")))

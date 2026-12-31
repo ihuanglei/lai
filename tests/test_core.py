@@ -13,7 +13,7 @@ import unittest
 import zlib
 from pathlib import Path
 
-from core.attachments import extract_local_paths_from_paste, load_attachment, prune_old_uploads
+from core.attachments import extract_local_paths_from_paste, load_attachment, materialize_attachment, prune_old_uploads
 from core.commands import commands
 from core.engine import AgentEngine
 from core.events import AttachmentsChangedEvent, ExportReadyEvent
@@ -253,14 +253,38 @@ class CoreTest(unittest.TestCase):
     def test_attachments_and_upload_pruning(self) -> None:
         img = self.tmp_path / "a b.png"
         img.write_bytes(_make_png())
-        self.assertEqual(load_attachment(img).kind, "image")
+        queued_img = load_attachment(img)
+        self.assertEqual(queued_img.kind, "image")
+        self.assertEqual(queued_img.image_b64, "")  # lazy: not encoded until send time
+        mat_img = materialize_attachment(queued_img)
+        self.assertTrue(bool(mat_img.image_b64))
         self.assertEqual(extract_local_paths_from_paste(str(img).replace(" ", "\\ ")), [img.resolve()])
         self.assertEqual(extract_local_paths_from_paste("regular prose text"), [])
 
-        bad = self.tmp_path / "doc.pdf"
-        bad.write_bytes(b"%PDF-1.4\x00binary")
-        with self.assertRaises(ValueError):
-            load_attachment(bad)
+        video = self.tmp_path / "demo.mp4"
+        video.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        queued_vid = load_attachment(video)
+        self.assertEqual(queued_vid.kind, "path")
+        self.assertEqual(queued_vid.icon, "🎬")
+        self.assertIs(materialize_attachment(queued_vid), queued_vid)
+        video.unlink()
+        with self.assertRaises(FileNotFoundError):
+            materialize_attachment(queued_vid)
+
+        pdf = self.tmp_path / "doc.pdf"
+        pdf.write_bytes(b"%PDF-1.4\x00binary")
+        queued_pdf = load_attachment(pdf)
+        self.assertEqual(queued_pdf.text_content, "")
+        mat_pdf = materialize_attachment(queued_pdf)
+        self.assertEqual(mat_pdf.kind, "path")
+        self.assertEqual(mat_pdf.text_content, "")
+
+        txt = self.tmp_path / "note.txt"
+        txt.write_text("hello lai", encoding="utf-8")
+        queued_txt = load_attachment(txt)
+        self.assertEqual(queued_txt.kind, "file")
+        self.assertEqual(queued_txt.text_content, "")
+        self.assertEqual(materialize_attachment(queued_txt).text_content, "hello lai")
 
         uploads = Path(self._tmp.name) / ".lai" / "uploads"
         uploads.mkdir(parents=True, exist_ok=True)
@@ -1550,6 +1574,72 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(res["engine"], "rg")
         self.assertEqual(res["count"], 1)
         self.assertEqual(res["matches"][0]["path"], "note.txt")
+
+    def test_colab_model_presets_and_completion(self) -> None:
+        from core.backends.colab import resolve_colab_preset
+        from core.events import PanelEvent
+
+        gpu, model, ctx = resolve_colab_preset("L4", "qwen4-35b")
+        self.assertEqual(gpu, "L4")
+        self.assertEqual(model, "hf.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-Q2_K_XL")
+        self.assertEqual(ctx, "16384")
+
+        # Raw HuggingFace tree & blob URLs are normalized into Ollama hf.co/<repo>:<quant>
+        _, hf_model, _ = resolve_colab_preset(
+            "T4",
+            "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/main/UD-Q2_K_XL",
+        )
+        self.assertEqual(hf_model, "hf.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-Q2_K_XL")
+        _, blob_model, _ = resolve_colab_preset(
+            "L4",
+            "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/blob/main/UD-IQ4_XS/model.gguf",
+        )
+        self.assertEqual(blob_model, "hf.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-IQ4_XS")
+
+        # Multi-level /colab completion expands start -> GPU -> model presets
+        lvl1 = [cmd for cmd, _ in commands.complete("/colab ")]
+        self.assertIn("/colab start ", lvl1)
+        self.assertIn("/colab sync ", lvl1)
+        self.assertIn("/colab stop", lvl1)
+        lvl2 = [cmd for cmd, _ in commands.complete("/colab start ")]
+        self.assertIn("/colab start L4 ", lvl2)
+        self.assertIn("/colab start T4 ", lvl2)
+        l4_opts = [cmd for cmd, _ in commands.complete("/colab start L4 ")]
+        t4_opts = [cmd for cmd, _ in commands.complete("/colab start T4 ")]
+        self.assertIn("/colab start L4 qwen4-35b", l4_opts)
+        self.assertIn("/colab start T4 qwen4-35b", t4_opts)
+
+        # User-defined models persist in `.lai/colab_models.json` via `/colab add|models|rm`
+        empty = self.tmp_path / "empty_skills_colab"
+        empty.mkdir()
+        sess = ChatSession(session="t", remote_dir="/tmp", registry=SkillRegistry(skills_dir=empty))
+        ui = HeadlessUIAdapter()
+        handled, _ = commands.dispatch(
+            sess,
+            ui,
+            "/colab add qwen4-q4 https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/main/UD-IQ4_XS L4 16384",
+        )
+        self.assertTrue(handled)
+        self.assertIn("/colab start L4 qwen4-q4", [cmd for cmd, _ in commands.complete("/colab start L4 ")])
+        self.assertNotIn("/colab start T4 qwen4-q4", [cmd for cmd, _ in commands.complete("/colab start T4 ")])
+        self.assertIn("/colab rm qwen4-q4", [cmd for cmd, _ in commands.complete("/colab rm ")])
+
+        _, resolved_custom, _ = resolve_colab_preset("L4", "qwen4-q4")
+        self.assertEqual(resolved_custom, "hf.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-IQ4_XS")
+
+        ui.events.clear()
+        commands.dispatch(sess, ui, "/colab models")
+        self.assertTrue(any(isinstance(e, PanelEvent) and "qwen4-q4" in e.body for e in ui.events))
+
+        commands.dispatch(sess, ui, "/colab rm qwen4-q4")
+        self.assertNotIn("/colab start L4 qwen4-q4", [cmd for cmd, _ in commands.complete("/colab start L4 ")])
+
+        # Corrupt colab_models.json refuses overwrite instead of silently wiping user data
+        from core.backends.colab import get_colab_models_file, save_custom_colab_model
+
+        get_colab_models_file().write_text("{corrupt json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            save_custom_colab_model("another", "qwen3:8b")
 
 
 if __name__ == "__main__":
